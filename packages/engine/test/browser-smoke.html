@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- Manual browser check: build the package (npm run build), serve this folder's parent
+     (python3 -m http.server 8765 in packages/engine) and open /test/browser-smoke.html -->
+<meta charset="utf-8" />
+<title>open-mpc-engine browser smoke test</title>
+<pre id="out">running…</pre>
+<script type="module">
+  const out = document.getElementById('out')
+  try {
+    const { OpenMpcEngine } = await import('../dist/index.js')
+    const engine = new OpenMpcEngine()
+    const t0 = performance.now()
+    await engine.initialize()
+    const t1 = performance.now()
+    const parties = ['a', 'b', 'c']
+    const pump = sessions => {
+      const done = new Set()
+      while (done.size < sessions.size) {
+        for (const [, s] of sessions) {
+          for (let m = s.outputMessage(); m; m = s.outputMessage()) {
+            for (const r of m.receivers) if (sessions.get(r).inputMessage(m.body)) done.add(r)
+          }
+        }
+      }
+    }
+    const setup = engine.dkls.keygenSetup(undefined, 2, parties)
+    const keygen = new Map(parties.map(p => [p, engine.dkls.createKeygenSession(setup, p)]))
+    pump(keygen)
+    const shares = new Map(parties.map(p => [p, keygen.get(p).finish()]))
+    const t2 = performance.now()
+    const hash = crypto.getRandomValues(new Uint8Array(32))
+    const signSetup = engine.dkls.signSetup(shares.get('a').keyId(), 'm/0/1', hash, ['a', 'c'])
+    const sign = new Map(['a', 'c'].map(p => [p, engine.dkls.createSignSession(signSetup, p, shares.get(p))]))
+    pump(sign)
+    const signature = sign.get('a').finish()
+    const t3 = performance.now()
+    out.textContent =
+      `OK ${engine.version()} | wasm load ${(t1 - t0).toFixed(0)} ms | keygen 2-of-3 ${(t2 - t1).toFixed(0)} ms | ` +
+      `sign ${(t3 - t2).toFixed(0)} ms | signature ${signature.length} bytes`
+  } catch (error) {
+    out.textContent = `FAILED: ${error && error.stack ? error.stack : error}`
+  }
+</script>

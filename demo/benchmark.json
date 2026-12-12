@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-11T14:06:39.768Z",
+  "node": "v22.23.4",
+  "platform": "darwin arm64",
+  "setting": "2-of-3 key, 2 signers, all parties in one process, messages in memory",
+  "engines": {
+    "open-mpc-engine": {
+      "version": "open-mpc-engine 0.0.1 (ome-core: DKLs23 ECDSA, FROST Ed25519)",
+      "ecdsa": {
+        "keygen": {
+          "runs": 5,
+          "medianMs": 2640.4,
+          "messages": 30,
+          "bytes": 533184,
+          "largestMessage": 88080,
+          "setupBytes": 68,
+          "keyShareBytes": 49725
+        },
+        "sign": {
+          "runs": 30,
+          "medianMs": 16.2,
+          "minMs": 15.5,
+          "messages": 6,
+          "bytes": 161206,
+          "largestMessage": 53651,
+          "setupBytes": 140,
+          "signatureBytes": 65,
+          "allSignaturesVerify": true
+        }
+      },
+      "eddsa": {
+        "keygen": {
+          "runs": 5,
+          "medianMs": 7.9,
+          "messages": 24,
+          "bytes": 4302,
+          "largestMessage": 303,
+          "setupBytes": 68,
+          "keyShareBytes": 373
+        },
+        "sign": {
+          "runs": 30,
+          "medianMs": 4.5,
+          "minMs": 4.2,
+          "messages": 4,
+          "bytes": 636,
+          "largestMessage": 159,
+          "setupBytes": 139,
+          "signatureBytes": 64,
+          "allSignaturesVerify": true
+        }
+      }
+    }
+  },
+  "blocked": [],
+  "note": "Only this project's engine is recorded here. `node demo/bench.mjs` also measures the SDK's default engine on your machine and writes everything to demo/out/benchmark-all.json (not in git)."
+}

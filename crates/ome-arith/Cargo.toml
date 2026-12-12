@@ -1,0 +1,15 @@
+[package]
+name = "ome-arith"
+description = "open-mpc-engine: the protocol's pure arithmetic and delivery checks, written so they can be translated to Lean (Charon + Aeneas) and proved against the specification. NOT AUDITED."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Implements `Field` for the secp256k1 scalars (used by ome-core). The Lean
+# translation is made WITHOUT this feature, so it sees a crate with no dependencies.
+k256 = ["dep:k256"]
+
+[dependencies]
+k256 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }

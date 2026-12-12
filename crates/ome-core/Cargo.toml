@@ -1,0 +1,33 @@
+[package]
+name = "ome-core"
+description = "open-mpc-engine protocol core: DKLs23 threshold ECDSA, wire formats, no I/O. NOT AUDITED."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Compiles the ideal (trusted, single-process) OT used by tests. Never enable in a build that signs.
+insecure-test-ot = []
+
+[dependencies]
+# The pure arithmetic and delivery checks that are proved in Lean (see lean/OmeVerified).
+ome-arith = { path = "../ome-arith", features = ["k256"] }
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "hash2curve"] }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# "zeroize": the keystream state (which holds the session seed) is wiped when dropped.
+chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1", default-features = false, features = ["derive"] }
+subtle = { version = "2", default-features = false }
+# EdDSA half (spec 04). Without the default "serialization" feature: wire formats are ours.
+frost-ed25519 = { version = "=3.0.0", default-features = false }
+curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
+rand_core = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+k256 = { version = "0.13", features = ["ecdsa"] }
+hex = "0.4"
+ed25519-dalek = { version = "2", default-features = false }

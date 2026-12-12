@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "declaration": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@vultisig/mpc-types": ["../../../vultisig-sdk/packages/mpc-types/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/engine.test.ts", "test/helpers.ts"]
+}

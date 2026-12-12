@@ -1,0 +1,10 @@
+//! Honest parties in one process and a scripted party in the middle. See `src/net.rs`.
+#![no_main]
+use libfuzzer_sys::fuzz_target;
+use ome_fuzz::net::{run, Options};
+use ome_fuzz::proto::EcdsaSign;
+use ome_fuzz::script::Script;
+
+fuzz_target!(|script: Script| {
+    run::<EcdsaSign>(&script, Options { cheater: true, extra: true, always_extra: false });
+});

@@ -1,0 +1,161 @@
+[package]
+name = "ome-fuzz"
+description = "Coverage-guided fuzz targets for ome-core and ome-arith (cargo-fuzz / libFuzzer). Not part of the product."
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace, so the root workspace does not have to know about it.
+[workspace]
+
+[lib]
+name = "ome_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+# The only two crates this folder adds to the project.
+libfuzzer-sys = "0.4"
+arbitrary = "1"
+
+ome-core = { path = "../crates/ome-core" }
+ome-arith = { path = "../crates/ome-arith" }
+
+# NOT new to the project: the two independent signature verifiers that ome-core's
+# own tests use (its dev-dependencies, same versions as the root Cargo.lock).
+# Used only in src/verify.rs.
+k256 = { version = "0.13", features = ["ecdsa"] }
+ed25519-dalek = { version = "2", default-features = false }
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+[[example]]
+name = "gen_corpus"
+path = "examples/gen_corpus.rs"
+
+[[example]]
+name = "timing"
+path = "examples/timing.rs"
+
+[[bin]]
+name = "codec_reader"
+path = "fuzz_targets/codec_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "setup"
+path = "fuzz_targets/setup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyshare_ecdsa"
+path = "fuzz_targets/keyshare_ecdsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyshare_eddsa"
+path = "fuzz_targets/keyshare_eddsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arith"
+path = "fuzz_targets/arith.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "primitives"
+path = "fuzz_targets/primitives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_ecdsa_keygen"
+path = "fuzz_targets/raw_ecdsa_keygen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_ecdsa_sign"
+path = "fuzz_targets/raw_ecdsa_sign.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_eddsa_keygen"
+path = "fuzz_targets/raw_eddsa_keygen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_eddsa_sign"
+path = "fuzz_targets/raw_eddsa_sign.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_ecdsa_keygen"
+path = "fuzz_targets/net_ecdsa_keygen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_ecdsa_sign"
+path = "fuzz_targets/net_ecdsa_sign.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_eddsa_keygen"
+path = "fuzz_targets/net_eddsa_keygen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_eddsa_sign"
+path = "fuzz_targets/net_eddsa_sign.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seat_ecdsa_keygen"
+path = "fuzz_targets/seat_ecdsa_keygen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seat_eddsa_keygen"
+path = "fuzz_targets/seat_eddsa_keygen.rs"
+test = false
+doc = false
+bench = false

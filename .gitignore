@@ -1,0 +1,18 @@
+target/
+node_modules/
+*.wasm
+.DS_Store
+
+# Fuzzing (fuzz/README.md): build output, working corpora, crash files, coverage data
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+fuzz/coverage
+
+# Papers are not redistributed here; docs/papers/README.md says where to get them
+docs/papers/*.pdf
+
+# Local editor and agent settings
+.claude/
+.vscode/
+.idea/
