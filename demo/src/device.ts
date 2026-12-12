@@ -7,7 +7,7 @@
 // The orchestrator (../run.mjs) starts these processes and carries the pairing
 // "QR code" text from one device's output to another's input, which is what a
 // person does with a phone camera.
-import { assertOurEngine } from './boot'
+import { assertOurEngine, engine } from './boot'
 import { blocked, traffic } from './guard'
 // (the two imports above must stay first: see boot.ts)
 
@@ -96,6 +96,20 @@ const addressesOf = async (vault: { address(chain: Chain): Promise<string> }) =>
   Solana: await vault.address(Chain.Solana),
 })
 
+// The code a device shows after a vault was created, for people to compare
+// across devices: equal codes mean the same keys and the same set of devices
+// (packages/engine/README.md, "What the application must do").
+const fingerprintOf = (keyShares: { ecdsa: string; eddsa: string }): string => {
+  const ecdsa = engine.dkls.keyshareFromBytes(Buffer.from(keyShares.ecdsa, 'base64'))
+  const eddsa = engine.schnorr.keyshareFromBytes(Buffer.from(keyShares.eddsa, 'base64'))
+  try {
+    return engine.vaultFingerprint(ecdsa, eddsa).code
+  } finally {
+    ecdsa.free?.()
+    eddsa.free?.()
+  }
+}
+
 // -------------------------------------------------------------------- keygen
 
 const keygen = async (): Promise<void> => {
@@ -134,6 +148,7 @@ const keygen = async (): Promise<void> => {
     hexChainCode: vault.hexChainCode,
     addresses: await addressesOf(vault),
     keyShares: { ecdsa: describeKeyShare(share.keyShares.ecdsa), eddsa: describeKeyShare(share.keyShares.eddsa) },
+    fingerprint: fingerprintOf(share.keyShares),
     ms: Math.round(elapsed),
     steps,
     traffic,

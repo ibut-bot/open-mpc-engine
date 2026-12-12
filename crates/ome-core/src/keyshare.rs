@@ -12,6 +12,7 @@ use crate::codec::{check_party_id, Reader, Writer};
 use crate::ecdsa::ot_ext::{OtReceiverSetup, OtSenderSetup, RECEIVER_SETUP_LEN, SENDER_SETUP_LEN};
 use crate::error::Error;
 use crate::group::{mul_g, point_from_bytes, point_to_bytes, scalar_from_bytes, scalar_to_bytes, Point, Scalar};
+use crate::hash::h;
 use crate::poly::interpolate_points_at_zero;
 use crate::setup::MAX_PARTIES;
 use sha2::{Digest, Sha256};
@@ -371,6 +372,63 @@ impl EcdsaKeyshare {
         // validate() guarantees a non-identity key for any share built by keygen or from_bytes.
         point_to_bytes(&self.public_key).unwrap_or([0u8; 33])
     }
+
+    /// The fingerprint of this key (spec 03, "Fingerprint"): a hash of everything the
+    /// holders of the key must agree on, the channel public key of every
+    /// device included. It is the same on every device that holds a share of
+    /// the same key among the same devices, and nothing in it is secret.
+    ///
+    /// What it is for: the first message of a key generation is not
+    /// authenticated (trust on first use, spec 00 §5). If every device that
+    /// was meant to take part shows the same fingerprint, no stranger took a
+    /// seat: each device knows its own channel key and sees it in its own
+    /// seat, so all the seats are taken by those devices.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut shares = Vec::with_capacity(33 * self.public_shares.len());
+        for p in &self.public_shares {
+            shares.extend_from_slice(&point_to_bytes(p).unwrap_or([0u8; 33]));
+        }
+        let mut chans = Vec::with_capacity(33 * self.channel_pks.len());
+        for p in &self.channel_pks {
+            chans.extend_from_slice(&point_to_bytes(p).unwrap_or([0u8; 33]));
+        }
+        h(
+            "fp/ecdsa",
+            &[&self.key_id, &self.public_key_bytes(), &self.chain_code, &[self.threshold], &party_ids_bytes(&self.party_ids), &shares, &chans],
+        )
+    }
+}
+
+/// Party ids as one byte string that cannot be read in two ways: for every
+/// id, its length (4 bytes, big-endian) and its bytes.
+pub(crate) fn party_ids_bytes(ids: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for id in ids {
+        out.extend_from_slice(&(id.len() as u32).to_be_bytes());
+        out.extend_from_slice(id.as_bytes());
+    }
+    out
+}
+
+/// The fingerprint of a vault that has an ECDSA and an EdDSA key: both key
+/// fingerprints in one value (spec 03, "Fingerprint").
+pub fn vault_fingerprint(ecdsa: &[u8; 32], eddsa: &[u8; 32]) -> [u8; 32] {
+    h("fp/vault", &[ecdsa, eddsa])
+}
+
+/// A fingerprint as a code that people can compare by eye or read out:
+/// eight groups of five decimal digits (spec 03, "Fingerprint"). Group `g` is the
+/// 32-bit big-endian number in bytes `4g..4g+4`, modulo 100000.
+pub fn fingerprint_code(fingerprint: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(47);
+    for g in 0..8 {
+        let v = u32::from_be_bytes([fingerprint[4 * g], fingerprint[4 * g + 1], fingerprint[4 * g + 2], fingerprint[4 * g + 3]]) % 100_000;
+        if g > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{:05}", v));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -466,6 +524,77 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::dealer_shares;
     use super::*;
+
+    #[test]
+    fn the_fingerprint_is_the_same_on_every_device_and_changes_with_anything_the_devices_must_agree_on() {
+        let shares = dealer_shares(1, 2, &["a", "b", "c"]);
+        let fp = shares[0].fingerprint();
+        for ks in &shares {
+            assert_eq!(ks.fingerprint(), fp, "every holder shows the same fingerprint");
+            // Storing and loading does not change it.
+            assert_eq!(EcdsaKeyshare::from_bytes(&ks.to_bytes().unwrap()).unwrap().fingerprint(), fp);
+        }
+        // Another key among devices of the same names: another fingerprint.
+        let other = dealer_shares(2, 2, &["a", "b", "c"]);
+        assert_ne!(other[0].fingerprint(), fp);
+
+        // One public value changed at a time. (Such a share would not pass
+        // `validate`; the point is that the hash covers the value.)
+        let stranger = mul_g(&Scalar::from(7u64));
+        type Change = Box<dyn Fn(&mut EcdsaKeyshare)>;
+        let changed: Vec<(&str, Change)> = vec![
+            ("key id", Box::new(|k| k.key_id[31] ^= 1)),
+            ("public key", Box::new(move |k| k.public_key = stranger)),
+            ("chain code", Box::new(|k| k.chain_code[0] ^= 1)),
+            ("threshold", Box::new(|k| k.threshold = 3)),
+            ("a party id", Box::new(|k| k.party_ids[1] = "B".to_string())),
+            ("a public share", Box::new(move |k| k.public_shares[2] = stranger)),
+            ("the channel key of one device", Box::new(move |k| k.channel_pks[2] = stranger)),
+            ("the order of two channel keys", Box::new(|k| k.channel_pks.swap(0, 1))),
+        ];
+        for (what, change) in &changed {
+            let mut ks = dealer_shares(1, 2, &["a", "b", "c"]).remove(0);
+            change(&mut ks);
+            assert_ne!(ks.fingerprint(), fp, "{what} is part of the fingerprint");
+        }
+        // The secrets and the owner's seat are not part of it.
+        let mut ks = dealer_shares(1, 2, &["a", "b", "c"]).remove(0);
+        ks.my_index = 2;
+        ks.x_share = Scalar::from(9u64);
+        ks.channel_sk = Scalar::from(9u64);
+        assert_eq!(ks.fingerprint(), fp);
+
+        // Party ids are framed: ["ab", "c"] and ["a", "bc"] differ.
+        assert_ne!(party_ids_bytes(&["ab".to_string(), "c".to_string()]), party_ids_bytes(&["a".to_string(), "bc".to_string()]));
+    }
+
+    #[test]
+    fn the_fingerprint_code_is_eight_groups_of_five_digits() {
+        // 0x00000000 -> 00000; 0xFFFFFFFF = 4294967295 -> 67295; 0x000186A0 = 100000 -> 00000;
+        // 0x0001869F = 99999; 0x00000001 -> 00001; 0x075BCD15 = 123456789 -> 56789.
+        let mut fp = [0u8; 32];
+        fp[4..8].copy_from_slice(&[0xFF; 4]);
+        fp[8..12].copy_from_slice(&[0x00, 0x01, 0x86, 0xA0]);
+        fp[12..16].copy_from_slice(&[0x00, 0x01, 0x86, 0x9F]);
+        fp[16..20].copy_from_slice(&[0, 0, 0, 1]);
+        fp[20..24].copy_from_slice(&[0x07, 0x5B, 0xCD, 0x15]);
+        assert_eq!(fingerprint_code(&fp), "00000 67295 00000 99999 00001 56789 00000 00000");
+
+        // A fixed vector, so that the hash layout cannot change unnoticed.
+        let shares = dealer_shares(1, 2, &["a", "b", "c"]);
+        let code = fingerprint_code(&shares[0].fingerprint());
+        assert_eq!(code.len(), 47);
+        assert!(code.split(' ').all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_digit())));
+        assert_eq!(code, FIXED_ECDSA_CODE);
+
+        // The vault's fingerprint depends on both keys, and on which is which.
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        assert_ne!(vault_fingerprint(&a, &b), vault_fingerprint(&b, &a));
+        assert_ne!(vault_fingerprint(&a, &b), vault_fingerprint(&a, &a));
+    }
+
+    const FIXED_ECDSA_CODE: &str = "79225 42293 81450 71943 03015 11264 58129 44311";
 
     #[test]
     fn roundtrip() {

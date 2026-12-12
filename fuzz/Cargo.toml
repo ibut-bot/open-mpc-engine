@@ -20,7 +20,9 @@ path = "src/lib.rs"
 libfuzzer-sys = "0.4"
 arbitrary = "1"
 
-ome-core = { path = "../crates/ome-core" }
+# "insecure-test-base-ot-memo": the test hook `KeygenSession::new_insecure_test_memo`, which the ECDSA key
+# generation targets use (src/proto.rs). No other target touches it. Nothing outside this folder enables it.
+ome-core = { path = "../crates/ome-core", features = ["insecure-test-base-ot-memo"] }
 ome-arith = { path = "../crates/ome-arith" }
 
 # NOT new to the project: the two independent signature verifiers that ome-core's
@@ -156,6 +158,27 @@ bench = false
 [[bin]]
 name = "seat_eddsa_keygen"
 path = "fuzz_targets/seat_eddsa_keygen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_eddsa_keygen_bound"
+path = "fuzz_targets/raw_eddsa_keygen_bound.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_eddsa_keygen_bound"
+path = "fuzz_targets/net_eddsa_keygen_bound.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seat_eddsa_keygen_bound"
+path = "fuzz_targets/seat_eddsa_keygen_bound.rs"
 test = false
 doc = false
 bench = false

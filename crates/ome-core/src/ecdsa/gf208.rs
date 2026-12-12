@@ -4,10 +4,12 @@
 //! Adapted from `0xCarbon/DKLs23` v0.6.2 (commit b2b1cc5),
 //! `dkls23-core/src/utilities/ot/extension.rs` (`field_mul`),
 //! Copyright © 2024 0xCarbon, licensed MIT OR Apache-2.0 (see `THIRD_PARTY.md`).
-//! Changes: fixed-size arguments, no error path, masking without `subtle`.
+//! Changes: fixed-size arguments, no error path.
 //!
 //! Elements are 26 bytes, little-endian: bit `k` of byte `i` is the coefficient
 //! of `X^(8i+k)`. The modulus is `f(X) = X^208 + X^9 + X^3 + X + 1`.
+
+use subtle::{Choice, ConditionallySelectable};
 
 pub const FE_BYTES: usize = 26;
 pub type Fe = [u8; FE_BYTES];
@@ -23,6 +25,14 @@ pub fn add(a: &Fe, b: &Fe) -> Fe {
     out
 }
 
+/// All-ones if `bit` is 1, zero if it is 0. `Choice::from` hides the bit from
+/// the optimiser; a hand-written `0 - bit` mask was compiled to a branch on the
+/// bit (seen in the shipped WebAssembly).
+#[inline]
+fn mask64(bit: u64) -> u64 {
+    u64::conditional_select(&0, &u64::MAX, Choice::from(bit as u8))
+}
+
 /// `left · right mod f`. `left` may be secret: no branch depends on its bits.
 pub fn mul(left: &Fe, right: &Fe) -> Fe {
     let mut a = [0u64; WORDS];
@@ -35,7 +45,7 @@ pub fn mul(left: &Fe, right: &Fe) -> Fe {
     // Comb multiplication (Hankerson–Menezes–Vanstone, Alg. 2.34).
     for k in 0..64 {
         for j in 0..WORDS {
-            let mask = 0u64.wrapping_sub((a[j] >> k) & 1);
+            let mask = mask64((a[j] >> k) & 1);
             for i in 0..=WORDS {
                 c[j + i] ^= b[i] & mask;
             }

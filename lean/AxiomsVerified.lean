@@ -39,3 +39,17 @@ open OmeVerified
 #print axioms parse_envelope.spec
 #print axioms parse_envelope.never_panics
 #print axioms parse_envelope.spec_layout
+-- The envelope read at the fixed offsets (`OmeVerified/Envelope.lean`).
+#print axioms parse_envelope.accepted_is_encoding
+#print axioms parse_envelope.accepts_encoding
+#print axioms parse_envelope.injective
+-- The concrete curve secp256k1 (`OmeVerified/Secp256k1.lean`).
+#print axioms point_Fq_ne
+#print axioms point_Fq_ne_zero
+#print axioms lagrange_at_zero.spec_secp256k1
+#print axioms secp256k1_lagrange_reconstructs
+#print axioms secp256k1_lagrange_reconstructs_key
+#print axioms secp256k1_dealer_share_accepted
+#print axioms secp256k1_static_shares_child_key
+#print axioms secp256k1_signature_verifies
+#print axioms secp256k1_signature_verifies_honest

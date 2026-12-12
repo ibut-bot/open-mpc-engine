@@ -8,6 +8,12 @@ fuzz/target
 fuzz/corpus
 fuzz/artifacts
 fuzz/coverage
+# what libFuzzer writes next to the program when an input fails
+fuzz/crash-*
+fuzz/timeout-*
+fuzz/oom-*
+fuzz/leak-*
+fuzz/slow-unit-*
 
 # Papers are not redistributed here; docs/papers/README.md says where to get them
 docs/papers/*.pdf

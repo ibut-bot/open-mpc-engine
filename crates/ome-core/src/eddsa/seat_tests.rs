@@ -66,3 +66,67 @@ fn keygen_intruder_cannot_keep_a_seat_once_the_real_device_shows_up() {
         assert_eq!(real[0].finish().err().unwrap().code(), 4);
     }
 }
+
+/// Delivers every message of every session to the sessions it names, until
+/// nothing is left. `names[i]` is the name of `sessions[i]`.
+fn deliver_all(sessions: &mut [EddsaKeygenSession], names: &[String]) {
+    loop {
+        let mut moved = false;
+        for i in 0..sessions.len() {
+            while let Some(m) = sessions[i].output_message() {
+                moved = true;
+                for j in 0..sessions.len() {
+                    if j != i && m.receivers.contains(&names[j]) {
+                        sessions[j].input_message(&m.body).unwrap();
+                    }
+                }
+            }
+        }
+        if !moved {
+            return;
+        }
+    }
+}
+
+/// What the key fingerprint is for (spec 03, "Fingerprint"). A free-standing key
+/// generation cannot tell who sends the first message. Somebody who controls
+/// the relay can therefore keep the real devices apart and run one key
+/// generation with each of them, in the name of the other: both real devices
+/// finish and each stores a key share, of two different keys, and in both
+/// keys the other seat belongs to the intruder. Neither device can notice
+/// this by itself. Their fingerprints differ, so the people at the two
+/// devices notice it when they compare what the devices show.
+#[test]
+fn devices_that_were_kept_apart_by_an_intruder_show_different_fingerprints() {
+    let names = ids(2);
+    let setup = KeygenSetup { kind: KIND_EDDSA_KEYGEN, instance_id: [0x5f; 32], threshold: 2, key_id: None, party_ids: ids(2) }
+        .encode()
+        .unwrap();
+    let mut real = sessions(&setup, 2, 3);
+    let mut intruder = sessions(&setup, 2, 4);
+    let real_1 = real.pop().unwrap();
+    let real_0 = real.pop().unwrap();
+    let intruder_1 = intruder.pop().unwrap();
+    let intruder_0 = intruder.pop().unwrap();
+
+    // The real device-0 with the intruder in the seat of device-1 ...
+    let mut left = [real_0, intruder_1];
+    deliver_all(&mut left, &names);
+    // ... and the intruder in the seat of device-0 with the real device-1.
+    let mut right = [intruder_0, real_1];
+    deliver_all(&mut right, &names);
+
+    let device_0 = left[0].finish().expect("the real device-0 finishes and stores a key share");
+    let with_device_0 = left[1].finish().unwrap();
+    let with_device_1 = right[0].finish().unwrap();
+    let device_1 = right[1].finish().expect("the real device-1 finishes and stores a key share");
+
+    // Inside each of the two key generations everything agrees ...
+    assert_eq!(device_0.fingerprint(), with_device_0.fingerprint());
+    assert_eq!(device_1.fingerprint(), with_device_1.fingerprint());
+    // ... but the two real devices do not hold the same key among the same
+    // devices, and their fingerprints say so.
+    assert_ne!(device_0.public_key, device_1.public_key);
+    assert_ne!(device_0.fingerprint(), device_1.fingerprint());
+    assert_ne!(crate::keyshare::fingerprint_code(&device_0.fingerprint()), crate::keyshare::fingerprint_code(&device_1.fingerprint()));
+}

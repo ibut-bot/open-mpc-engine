@@ -24,7 +24,7 @@ use crate::poly::{commit_eval, commit_poly, eval_point, poly_eval, share_is_vali
 use crate::prg::{live, Prg};
 use crate::setup::{party_index, psid, KeygenSetup, KIND_ECDSA_KEYGEN};
 use std::collections::VecDeque;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const LAST_ROUND: u8 = 4;
 
@@ -96,6 +96,14 @@ pub struct KeygenSession {
     /// (`CHEAT_*`). Does not exist outside test builds.
     #[cfg(test)]
     pub(crate) test_cheat: u8,
+
+    /// INSECURE test hook (cargo feature `insecure-test-base-ot-memo`, see
+    /// [`KeygenSession::new_insecure_test_memo`]). `Some` in a session made by
+    /// that constructor: per counterparty, the base OT this session started
+    /// with it, which the process-wide table keeps. Always `None` in a session
+    /// made by [`KeygenSession::new`].
+    #[cfg(feature = "insecure-test-base-ot-memo")]
+    memo: Option<Vec<Option<std::sync::Arc<memo::Started>>>>,
 }
 
 // Deviations a simulated cheating party can perform in tests (see `cheats`).
@@ -125,6 +133,164 @@ fn ot_sid(sid: &[u8; 32], alice: u8, bob: u8) -> [u8; 32] {
 
 fn pok_challenge(sid: &[u8; 32], index: u8, a0: &[u8; 33], t: &[u8; 33]) -> Scalar {
     h2s("kg/pok", &[sid, &[index], a0, t])
+}
+
+/// The base-OT part of a round-2 private message: the seed and the 256
+/// encryption proofs of the sender as Alice, its proof of knowledge as Bob.
+const BASE_OT_PART_LEN: usize = K2_P2P_LEN - 64;
+
+const BASE_OT_NO_PARSE: &str = "base-OT message does not parse";
+
+/// The base-OT part of a round-2 private message, read and not yet used.
+struct BaseOtIn {
+    /// `None`: it does not parse.
+    parsed: Option<(AliceBaseMessage, DlogProof)>,
+    /// INSECURE test hook: what these bytes lead to, from the table. If it is
+    /// there, `parsed` is not looked at.
+    #[cfg(feature = "insecure-test-base-ot-memo")]
+    remembered: Option<std::sync::Arc<memo::Finished>>,
+}
+
+fn parse_base_ot(part: &[u8]) -> Option<(AliceBaseMessage, DlogProof)> {
+    let mut r = Reader::new(part);
+    let seed = r.array32().ok()?;
+    let mut proofs = Vec::with_capacity(BASE_OTS);
+    for _ in 0..BASE_OTS {
+        proofs.push(EncProof::decode(&mut r).ok()?);
+    }
+    let dlog = DlogProof::decode(&mut r).ok()?;
+    Some((AliceBaseMessage { seed, proofs }, dlog))
+}
+
+/// What the base-OT messages of party `peer` lead to, given our two states:
+/// our OT-extension setups with that party, or why the party is to blame.
+fn base_ot_outcome(
+    alice_state: &AliceBaseState,
+    bob_state: &BobBaseState,
+    sid: &[u8; 32],
+    me: u8,
+    peer: u8,
+    parsed: Option<(AliceBaseMessage, DlogProof)>,
+) -> Result<(OtSenderSetup, OtReceiverSetup), &'static str> {
+    let (alice_msg, dlog) = match parsed {
+        Some(v) => v,
+        None => return Err(BASE_OT_NO_PARSE),
+    };
+    // Wrapped at once: `OtSenderSetup` wipes itself when dropped, also on the
+    // error return below.
+    let sender = match base_ot::alice_finish(alice_state, &ot_sid(sid, me, peer), &dlog) {
+        Some((delta, seeds)) => OtSenderSetup { delta, seeds },
+        None => return Err("base-OT proof of knowledge failed"),
+    };
+    let (seeds0, seeds1) = match base_ot::bob_finish(bob_state, &ot_sid(sid, peer, me), &alice_msg) {
+        Some(v) => v,
+        None => return Err("base-OT encryption proof failed"),
+    };
+    Ok((sender, OtReceiverSetup { seeds0, seeds1 }))
+}
+
+/// INSECURE, FOR TESTS AND FUZZING ONLY (cargo feature
+/// `insecure-test-base-ot-memo`): the process-wide table behind
+/// [`KeygenSession::new_insecure_test_memo`]. It holds base-OT secrets and is
+/// never wiped.
+#[cfg(feature = "insecure-test-base-ot-memo")]
+mod memo {
+    use super::{AliceBaseState, BobBaseState, OtReceiverSetup, OtSenderSetup};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// The base OT one session started with one counterparty, in both roles.
+    pub(super) struct Started {
+        /// `H(seed of this base OT, session id, own index, counterparty)`.
+        pub key: [u8; 32],
+        pub alice: AliceBaseState,
+        pub bob: BobBaseState,
+        /// What the session sends: seed, encryption proofs, proof of knowledge.
+        pub message: Vec<u8>,
+    }
+
+    /// The OT-extension setups a base OT ended with.
+    pub(super) struct Setups {
+        delta: [u8; 32],
+        seeds: Vec<[u8; 32]>,
+        seeds0: Vec<[u8; 32]>,
+        seeds1: Vec<[u8; 32]>,
+    }
+
+    /// What a received base-OT message led to: the setups, or the reason the
+    /// sender is blamed for.
+    pub(super) type Finished = Result<Setups, &'static str>;
+
+    // Beyond these sizes results are computed and not kept. About 100 kB per
+    // start, 25 kB per successful finish, a few bytes per failed one.
+    const MAX_STARTED: usize = 1024;
+    const MAX_FINISHED: usize = 4096;
+    const MAX_FAILED: usize = 1 << 18;
+
+    static STARTED: Mutex<Option<HashMap<[u8; 32], Arc<Started>>>> = Mutex::new(None);
+    static FINISHED: Mutex<Option<HashMap<[u8; 32], Arc<Finished>>>> = Mutex::new(None);
+    static KEPT: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+    #[cfg(test)]
+    thread_local! {
+        /// How many base-OT starts and finishes this thread had to compute.
+        pub(super) static COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn started(key: &[u8; 32]) -> Option<Arc<Started>> {
+        let guard = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|table| table.get(key).cloned())
+    }
+
+    pub(super) fn remember_start(start: Started) -> Arc<Started> {
+        #[cfg(test)]
+        COMPUTED.with(|c| c.set(c.get() + 1));
+        let start = Arc::new(start);
+        let mut guard = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        let table = guard.get_or_insert_with(HashMap::new);
+        if table.len() < MAX_STARTED {
+            table.insert(start.key, start.clone());
+        }
+        start
+    }
+
+    pub(super) fn finished(key: &[u8; 32]) -> Option<Arc<Finished>> {
+        let guard = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|table| table.get(key).cloned())
+    }
+
+    pub(super) fn remember_finish(key: [u8; 32], outcome: Result<(OtSenderSetup, OtReceiverSetup), &'static str>) -> Arc<Finished> {
+        #[cfg(test)]
+        COMPUTED.with(|c| c.set(c.get() + 1));
+        let outcome: Arc<Finished> = Arc::new(match outcome {
+            Ok((sender, receiver)) => {
+                Ok(Setups { delta: sender.delta, seeds: sender.seeds.clone(), seeds0: receiver.seeds0.clone(), seeds1: receiver.seeds1.clone() })
+            }
+            Err(reason) => Err(reason),
+        });
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let room = if outcome.is_ok() { kept.0 < MAX_FINISHED } else { kept.1 < MAX_FAILED };
+        if room {
+            if outcome.is_ok() {
+                kept.0 += 1;
+            } else {
+                kept.1 += 1;
+            }
+            let mut guard = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_or_insert_with(HashMap::new).insert(key, outcome.clone());
+        }
+        outcome
+    }
+
+    /// A fresh copy of the setups, or the reason for the blame.
+    pub(super) fn replay(found: &Finished) -> Result<(OtSenderSetup, OtReceiverSetup), &'static str> {
+        match found {
+            Ok(s) => {
+                Ok((OtSenderSetup { delta: s.delta, seeds: s.seeds.clone() }, OtReceiverSetup { seeds0: s.seeds0.clone(), seeds1: s.seeds1.clone() }))
+            }
+            Err(reason) => Err(reason),
+        }
+    }
 }
 
 impl KeygenSession {
@@ -220,9 +386,48 @@ impl KeygenSession {
             result: None,
             #[cfg(test)]
             test_cheat: 0,
+            #[cfg(feature = "insecure-test-base-ot-memo")]
+            memo: None,
         };
         let body = s.mailbox.open_broadcast(1, &s.own_k1);
         s.queue_broadcast(body);
+        Ok(s)
+    }
+
+    /// INSECURE, FOR TESTS AND FUZZING ONLY. Exists only with the cargo
+    /// feature `insecure-test-base-ot-memo`, which no build of the product
+    /// enables.
+    ///
+    /// A session that follows the protocol exactly as one made by
+    /// [`KeygenSession::new`] does: it sends messages of the same form, a
+    /// party running it completes a key generation with parties that do not,
+    /// and it runs every check on what it receives, with the same outcome.
+    /// What differs is where the cost of the base OT goes:
+    ///
+    /// * The base OT with each counterparty draws its randomness from a
+    ///   generator of its own, keyed with 32 bytes taken from the session's
+    ///   generator. What the session sends for the base OT is then a function
+    ///   of those 32 bytes and the session id, and is computed (by the real
+    ///   `base_ot::alice_start` and `base_ot::bob_start`) only the first time
+    ///   this process sees that pair.
+    /// * What a received base-OT message leads to (it does not parse, one of
+    ///   its proofs fails, or the OT setup it gives) is a function of the
+    ///   above and of the bytes received. It is computed by the same code as
+    ///   in an ordinary session, only the first time this process sees those
+    ///   bytes for that base OT.
+    ///
+    /// Both are kept for the life of the process in a table that is never
+    /// wiped, secrets included. That is what makes this insecure: with a fresh
+    /// seed nothing is ever found in the table, and every secret of the base
+    /// OT stays in memory.
+    #[cfg(feature = "insecure-test-base-ot-memo")]
+    pub fn new_insecure_test_memo(setup_bytes: &[u8], local_id: &str, seed: &[u8; 32]) -> Result<KeygenSession, Error> {
+        let mut s = KeygenSession::new(setup_bytes, local_id, seed)?;
+        let mut started = Vec::with_capacity(s.n);
+        for _ in 0..s.n {
+            started.push(None);
+        }
+        s.memo = Some(started);
         Ok(s)
     }
 
@@ -268,6 +473,14 @@ impl KeygenSession {
             self.ot_bob[k] = None;
             self.ot_sender[k] = None;
             self.ot_receiver[k] = None;
+        }
+        // The session lets go of its base-OT states; the table of the test
+        // hook keeps them (that is the insecure part).
+        #[cfg(feature = "insecure-test-base-ot-memo")]
+        if let Some(started) = self.memo.as_mut() {
+            for s in started.iter_mut() {
+                *s = None;
+            }
         }
     }
 
@@ -380,9 +593,16 @@ impl KeygenSession {
         let a_bytes = points_bytes(&commitments).ok_or(Error::State("degenerate polynomial commitment"))?;
         let mut a0 = [0u8; 33];
         a0.copy_from_slice(&a_bytes[0..33]);
-        let k = live(&mut self.prg)?.nonzero_scalar();
+        // Wiped on every exit: with `k` and the public `z`, anyone can compute `a_0`.
+        let k = Zeroizing::new(live(&mut self.prg)?.nonzero_scalar());
         let t_bytes = point_to_bytes(&mul_g(&k)).ok_or(Error::State("degenerate nonce"))?;
-        let mut z = k + pok_challenge(&self.sid, self.me, &a0, &t_bytes) * self.coeffs[0];
+        // `c·a_0` is as good as `a_0` (c is public), so it is wiped too; the operands go
+        // by reference so that no by-value copy of a secret is made for the call.
+        let c = pok_challenge(&self.sid, self.me, &a0, &t_bytes);
+        #[allow(clippy::op_ref)]
+        let ca = Zeroizing::new(&c * &self.coeffs[0]);
+        #[allow(clippy::op_ref)]
+        let mut z = &*k + &*ca;
         if self.cheats(CHEAT_BAD_POK) {
             z += Scalar::ONE;
         }
@@ -411,27 +631,116 @@ impl KeygenSession {
                 share += Scalar::ONE;
             }
             let zc = commit("kg/zero", &[&self.sid, &[self.me], &[peer], &self.zero_out[j], &self.zero_salt[j]]);
-            let (alice_state, alice_msg) = base_ot::alice_start(live(&mut self.prg)?, &ot_sid(&self.sid, self.me, peer))
-                .ok_or(Error::State("base OT could not start"))?;
-            let (bob_state, bob_msg) = base_ot::bob_start(live(&mut self.prg)?, &ot_sid(&self.sid, peer, self.me))
-                .ok_or(Error::State("base OT could not start"))?;
             let mut w = Writer::new();
             w.bytes(&scalar_to_bytes(&share));
             w.bytes(&zc);
-            w.bytes(&alice_msg.seed);
-            for p in &alice_msg.proofs {
-                p.encode(&mut w).ok_or(Error::State("degenerate base-OT proof"))?;
-            }
-            bob_msg.encode(&mut w).ok_or(Error::State("degenerate base-OT proof"))?;
+            self.start_base_ot(j, &mut w)?;
             let mut plain = w.into_vec();
             let sealed = self.mailbox.sealed_p2p(2, peer, &plain);
             plain.zeroize();
             let body = sealed?;
             self.queue_p2p(peer, body);
-            self.ot_alice[j] = Some(alice_state);
-            self.ot_bob[j] = Some(bob_state);
         }
         Ok(())
+    }
+
+    /// Starts the base OT with party `j` in both roles, keeps the two states
+    /// and appends our two messages to `w`: the seed and the 256 encryption
+    /// proofs (we are Alice), then the proof of knowledge (we are Bob).
+    fn start_base_ot(&mut self, j: usize, w: &mut Writer) -> Result<(), Error> {
+        let peer = j as u8;
+        #[cfg(feature = "insecure-test-base-ot-memo")]
+        if self.memo.is_some() {
+            return self.start_base_ot_memo(j, w);
+        }
+        let (alice_state, alice_msg) = base_ot::alice_start(live(&mut self.prg)?, &ot_sid(&self.sid, self.me, peer))
+            .ok_or(Error::State("base OT could not start"))?;
+        let (bob_state, bob_msg) = base_ot::bob_start(live(&mut self.prg)?, &ot_sid(&self.sid, peer, self.me))
+            .ok_or(Error::State("base OT could not start"))?;
+        w.bytes(&alice_msg.seed);
+        for p in &alice_msg.proofs {
+            p.encode(w).ok_or(Error::State("degenerate base-OT proof"))?;
+        }
+        bob_msg.encode(w).ok_or(Error::State("degenerate base-OT proof"))?;
+        self.ot_alice[j] = Some(alice_state);
+        self.ot_bob[j] = Some(bob_state);
+        Ok(())
+    }
+
+    /// INSECURE test hook: [`KeygenSession::start_base_ot`] for a session made
+    /// by [`KeygenSession::new_insecure_test_memo`]. The same two functions
+    /// start the base OT, with a generator of their own, and only if the
+    /// table does not hold this start already.
+    #[cfg(feature = "insecure-test-base-ot-memo")]
+    fn start_base_ot_memo(&mut self, j: usize, w: &mut Writer) -> Result<(), Error> {
+        let peer = j as u8;
+        let mut seed = live(&mut self.prg)?.bytes32();
+        let key = h("test/memo/start", &[&seed, &self.sid, &[self.me], &[peer]]);
+        let started = match memo::started(&key) {
+            Some(found) => found,
+            None => {
+                let mut prg = Prg::from_seed(&seed);
+                let (alice, alice_msg) =
+                    base_ot::alice_start(&mut prg, &ot_sid(&self.sid, self.me, peer)).ok_or(Error::State("base OT could not start"))?;
+                let (bob, bob_msg) =
+                    base_ot::bob_start(&mut prg, &ot_sid(&self.sid, peer, self.me)).ok_or(Error::State("base OT could not start"))?;
+                let mut m = Writer::new();
+                m.bytes(&alice_msg.seed);
+                for p in &alice_msg.proofs {
+                    p.encode(&mut m).ok_or(Error::State("degenerate base-OT proof"))?;
+                }
+                bob_msg.encode(&mut m).ok_or(Error::State("degenerate base-OT proof"))?;
+                memo::remember_start(memo::Started { key, alice, bob, message: m.into_vec() })
+            }
+        };
+        seed.zeroize();
+        w.bytes(&started.message);
+        if let Some(list) = self.memo.as_mut() {
+            list[j] = Some(started);
+        }
+        Ok(())
+    }
+
+    /// Reads the base-OT part of the round-2 private message of party `j`:
+    /// the seed, the 256 encryption proofs and the proof of knowledge.
+    #[allow(unused_variables)]
+    fn read_base_ot(&self, j: usize, part: &[u8]) -> BaseOtIn {
+        #[cfg(feature = "insecure-test-base-ot-memo")]
+        if let Some(started) = self.memo.as_ref().and_then(|list| list[j].clone()) {
+            // Either these very bytes were handled before for this base OT,
+            // or they are handled now, by the same code as below and in
+            // `finish_base_ot`.
+            let key = h("test/memo/finish", &[&started.key, part]);
+            let found = match memo::finished(&key) {
+                Some(found) => found,
+                None => {
+                    let outcome = base_ot_outcome(&started.alice, &started.bob, &self.sid, self.me, j as u8, parse_base_ot(part));
+                    memo::remember_finish(key, outcome)
+                }
+            };
+            return BaseOtIn { parsed: None, remembered: Some(found) };
+        }
+        BaseOtIn {
+            parsed: parse_base_ot(part),
+            #[cfg(feature = "insecure-test-base-ot-memo")]
+            remembered: None,
+        }
+    }
+
+    /// Check 7: finishes the base OT with party `j` in both directions.
+    fn finish_base_ot(&mut self, j: usize, input: BaseOtIn) -> Result<(OtSenderSetup, OtReceiverSetup), Error> {
+        let peer = j as u8;
+        #[cfg(feature = "insecure-test-base-ot-memo")]
+        if let Some(found) = &input.remembered {
+            return memo::replay(found).map_err(|reason| Error::blame(peer, reason));
+        }
+        let parsed = input.parsed;
+        if parsed.is_none() {
+            return Err(Error::blame(peer, BASE_OT_NO_PARSE));
+        }
+        let alice_state = self.ot_alice[j].take().ok_or(Error::State("missing base-OT state"))?;
+        let bob_state = self.ot_bob[j].take().ok_or(Error::State("missing base-OT state"))?;
+        base_ot_outcome(&alice_state, &bob_state, &self.sid, self.me, peer, parsed).map_err(|reason| Error::blame(peer, reason))
     }
 
     // ---- K2 → send K3 -----------------------------------------------------
@@ -527,19 +836,7 @@ impl KeygenSession {
             let mut r = Reader::new(&p2p);
             let share = scalar_from_bytes(&r.array32()?);
             let zc = r.array32()?;
-            let ot_seed = r.array32()?;
-            let mut proofs = Vec::with_capacity(BASE_OTS);
-            let mut proofs_ok = true;
-            for _ in 0..BASE_OTS {
-                match EncProof::decode(&mut r) {
-                    Ok(p) => proofs.push(p),
-                    Err(_) => {
-                        proofs_ok = false;
-                        break;
-                    }
-                }
-            }
-            let dlog = if proofs_ok { DlogProof::decode(&mut r).ok() } else { None };
+            let base_ot_in = self.read_base_ot(j, r.take(BASE_OT_PART_LEN)?);
             p2p.zeroize();
             // 5. the share lies on the committed polynomial
             let share = match share {
@@ -549,23 +846,9 @@ impl KeygenSession {
             x_share += share;
             self.zero_commit_in[j] = zc;
             // 7. base OT, both directions
-            let dlog = match dlog {
-                Some(d) => d,
-                None => return Err(Error::blame(peer, "base-OT message does not parse")),
-            };
-            let alice_state = self.ot_alice[j].take().ok_or(Error::State("missing base-OT state"))?;
-            let bob_state = self.ot_bob[j].take().ok_or(Error::State("missing base-OT state"))?;
-            let (delta, seeds) = match base_ot::alice_finish(&alice_state, &ot_sid(&self.sid, self.me, peer), &dlog) {
-                Some(v) => v,
-                None => return Err(Error::blame(peer, "base-OT proof of knowledge failed")),
-            };
-            let alice_msg = AliceBaseMessage { seed: ot_seed, proofs };
-            let (seeds0, seeds1) = match base_ot::bob_finish(&bob_state, &ot_sid(&self.sid, peer, self.me), &alice_msg) {
-                Some(v) => v,
-                None => return Err(Error::blame(peer, "base-OT encryption proof failed")),
-            };
-            self.ot_sender[j] = Some(OtSenderSetup { delta, seeds });
-            self.ot_receiver[j] = Some(OtReceiverSetup { seeds0, seeds1 });
+            let (ot_sender, ot_receiver) = self.finish_base_ot(j, base_ot_in)?;
+            self.ot_sender[j] = Some(ot_sender);
+            self.ot_receiver[j] = Some(ot_receiver);
 
             all_commitments.push(a_j);
             ccs.push(cc_j);
@@ -727,5 +1010,202 @@ impl KeygenSession {
         self.result = Some(share);
         self.wipe();
         Ok(())
+    }
+}
+
+/// Tests of the INSECURE test hook. They exist only with the cargo feature:
+///
+/// ```text
+/// cargo test -p ome-core --features insecure-test-base-ot-memo memo_tests
+/// ```
+#[cfg(all(test, feature = "insecure-test-base-ot-memo"))]
+mod memo_tests {
+    use super::*;
+    use crate::ecdsa::cheat_tests::{drive, envelope, Forger, Party};
+    use crate::envelope::BROADCAST;
+
+    struct Dev(KeygenSession);
+
+    impl Party for Dev {
+        fn send(&mut self) -> Option<OutMessage> {
+            self.0.output_message()
+        }
+        fn receive(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+            self.0.input_message(bytes)
+        }
+    }
+
+    fn ids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("device-{i}")).collect()
+    }
+
+    fn setup(t: u8, n: usize, tag: u8) -> Vec<u8> {
+        KeygenSetup { kind: KIND_ECDSA_KEYGEN, instance_id: [tag; 32], threshold: t, key_id: None, party_ids: ids(n) }.encode().unwrap()
+    }
+
+    fn seed(tag: u8, i: usize) -> [u8; 32] {
+        let mut s = [tag; 32];
+        s[0] = i as u8;
+        s
+    }
+
+    /// `with_table[i]`: party `i` runs a session of the test hook.
+    fn sessions(setup: &[u8], tag: u8, with_table: &[bool]) -> Vec<Dev> {
+        let names = ids(with_table.len());
+        (0..with_table.len())
+            .map(|i| {
+                let s = if with_table[i] {
+                    KeygenSession::new_insecure_test_memo(setup, &names[i], &seed(tag, i))
+                } else {
+                    KeygenSession::new(setup, &names[i], &seed(tag, i))
+                };
+                Dev(s.unwrap())
+            })
+            .collect()
+    }
+
+    /// Delivers everything in order. Returns the errors and everything sent.
+    fn run(devs: &mut [Dev]) -> (Vec<Option<Error>>, Vec<Vec<u8>>) {
+        let names = ids(devs.len());
+        let mut traffic = Vec::new();
+        let errors = drive(devs, &names, &mut |_, _, bytes| {
+            traffic.push(bytes.clone());
+            vec![bytes]
+        });
+        (errors, traffic)
+    }
+
+    fn shares(devs: &mut [Dev]) -> Vec<EcdsaKeyshare> {
+        devs.iter_mut()
+            .map(|d| {
+                assert!(d.0.is_done());
+                d.0.finish().unwrap()
+            })
+            .collect()
+    }
+
+    fn computed() -> usize {
+        memo::COMPUTED.with(|c| c.get())
+    }
+
+    #[test]
+    fn sessions_with_the_table_and_ordinary_sessions_make_one_key_together() {
+        let (t, n, tag) = (2u8, 3usize, 201u8);
+        let setup = setup(t, n, tag);
+        let mut devs = sessions(&setup, tag, &[true, false, true]);
+        let (errors, _) = run(&mut devs);
+        assert!(errors.iter().all(|e| e.is_none()), "{errors:?}");
+        let shares = shares(&mut devs);
+        for (i, ks) in shares.iter().enumerate() {
+            ks.validate().unwrap();
+            assert_eq!(ks.my_index as usize, i);
+            assert!(ks.public_key == shares[0].public_key && ks.key_id == shares[0].key_id);
+            assert!(ks.public_shares == shares[0].public_shares && ks.channel_pks == shares[0].channel_pks);
+            assert!(EcdsaKeyshare::from_bytes(&ks.to_bytes().unwrap()).is_ok());
+        }
+        // The OT-extension setups pair up, whichever kind of session made them.
+        for a in 0..n {
+            for b in 0..n {
+                if a == b {
+                    continue;
+                }
+                let sender = shares[a].ot_sender_setup(b as u8).unwrap();
+                let receiver = shares[b].ot_receiver_setup(a as u8).unwrap();
+                for k in 0..BASE_OTS {
+                    let bit = (sender.delta[k / 8] >> (k % 8)) & 1 == 1;
+                    assert!(sender.seeds[k] == if bit { receiver.seeds1[k] } else { receiver.seeds0[k] }, "parties {a} and {b}, OT {k}");
+                    assert!(receiver.seeds0[k] != receiver.seeds1[k]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_run_with_the_same_seeds_computes_no_base_ot_and_gives_the_same_bytes() {
+        let (t, n, tag) = (2u8, 2usize, 202u8);
+        let setup = setup(t, n, tag);
+        let before = computed();
+        let mut first = sessions(&setup, tag, &[true; 2]);
+        let (errors, traffic1) = run(&mut first);
+        assert!(errors.iter().all(|e| e.is_none()), "{errors:?}");
+        let shares1: Vec<Vec<u8>> = shares(&mut first).iter().map(|k| k.to_bytes().unwrap()).collect();
+        // Each of the two parties started one base OT (both roles) and finished one.
+        assert_eq!(computed() - before, 2 * n);
+
+        let mut second = sessions(&setup, tag, &[true; 2]);
+        let (errors, traffic2) = run(&mut second);
+        assert!(errors.iter().all(|e| e.is_none()), "{errors:?}");
+        let shares2: Vec<Vec<u8>> = shares(&mut second).iter().map(|k| k.to_bytes().unwrap()).collect();
+        assert_eq!(computed() - before, 2 * n, "the second run found everything in the table");
+        assert!(traffic1 == traffic2, "the same messages");
+        assert!(shares1 == shares2, "the same key shares");
+    }
+
+    /// What party 0 ends with when party 1, which holds its channel key,
+    /// changes the plaintext of its round-2 private message.
+    fn outcome_of(setup: &[u8], tag: u8, with_table: bool, change: &dyn Fn(&mut Vec<u8>)) -> Option<Error> {
+        let names = ids(2);
+        let first: Vec<Vec<u8>> = sessions(setup, tag, &[with_table; 2]).iter_mut().map(|d| d.0.output_message().unwrap().body).collect();
+        // The channel key of party 1, as its session derives it from the seed.
+        let mut prg = Prg::from_seed(&seed(tag, 1));
+        prg.bytes16();
+        let sk = prg.nonzero_scalar();
+        let pks: Vec<Point> = first
+            .iter()
+            .map(|m| {
+                let mut q = [0u8; 33];
+                q.copy_from_slice(&envelope(m).payload[0..33]);
+                point_from_bytes(&q).unwrap()
+            })
+            .collect();
+        let forger = Forger::new(1, sk, pks, &first, true);
+        let mut devs = sessions(setup, tag, &[with_table; 2]);
+        let errors = drive(&mut devs, &names, &mut |from, _, bytes| {
+            let env = envelope(&bytes);
+            if from == 1 && env.round == 2 && env.to != BROADCAST {
+                let mut plain = forger.plaintext(&bytes);
+                assert_eq!(plain.len(), K2_P2P_LEN);
+                change(&mut plain);
+                vec![forger.reseal(&bytes, &plain)]
+            } else {
+                vec![bytes]
+            }
+        });
+        errors[0].clone()
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn an_altered_base_ot_message_is_blamed_exactly_as_in_an_ordinary_session() {
+        let tag = 203u8;
+        let setup = setup(2, 2, tag);
+        // The plaintext: share, zero-seed commitment, then the base-OT part:
+        // seed, 256 encryption proofs, proof of knowledge.
+        let proofs = 96;
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>, &'static str)> = vec![
+            ("a point of an encryption proof is not a point", Box::new(move |p| p[proofs + 7 * ENC_PROOF_LEN] = 0x05), BASE_OT_NO_PARSE),
+            (
+                "the last response of the proof of knowledge",
+                Box::new(|p| {
+                    let at = p.len() - 1;
+                    p[at] ^= 1;
+                }),
+                "base-OT proof of knowledge failed",
+            ),
+            ("the last response of encryption proof 200", Box::new(move |p| p[proofs + 201 * ENC_PROOF_LEN - 1] ^= 1), "base-OT encryption proof failed"),
+            ("the seed all encryption proofs depend on", Box::new(|p| p[64] ^= 1), "base-OT encryption proof failed"),
+            ("the share", Box::new(|p| p[31] ^= 1), "share does not match the polynomial commitment"),
+        ];
+        for (what, change, reason) in cases {
+            let want = Some(Error::blame(1, reason));
+            assert_eq!(outcome_of(&setup, tag, false, &*change), want, "{what}: ordinary session");
+            assert_eq!(outcome_of(&setup, tag, true, &*change), want, "{what}: session with the table");
+            let before = computed();
+            assert_eq!(outcome_of(&setup, tag, true, &*change), want, "{what}: outcome taken from the table");
+            assert_eq!(computed(), before, "{what}: nothing was computed the second time");
+        }
+        // Control: nothing changed, nobody is blamed.
+        assert_eq!(outcome_of(&setup, tag, true, &|_| {}), None);
+        assert_eq!(outcome_of(&setup, tag, false, &|_| {}), None);
     }
 }

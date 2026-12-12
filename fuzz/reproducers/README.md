@@ -23,6 +23,26 @@ in the name of a listed device. It holds what the relay holds (the setup) and
 nothing else. "Real device" is the listed device itself, which is live in every
 run.
 
+## State after the second round on 2026-12-12
+
+The second round added three targets for the bound EdDSA key generation
+(`raw_eddsa_keygen_bound`, `net_eddsa_keygen_bound`, `seat_eddsa_keygen_bound`,
+spec 04 §2.5) and made the two whole-session targets of the ECDSA key
+generation about a hundred times faster with a test-only hook in the core
+(`../README.md`, "The ECDSA key generation and its base OT"). **It produced no
+new finding and no new file:** the bound targets never stopped, and none of
+the three limits below exists in the bound key generation (those targets do
+not accept them, whatever `OME_FUZZ_STRICT` says).
+
+The nine files below were replayed after the change and behave as the tables
+say. The ECDSA key generation targets now run sessions made with the hook by
+default; the three ECDSA key generation files give the same results with the
+ordinary session:
+
+```sh
+OME_FUZZ_REAL_BASE_OT=1 OME_FUZZ_STRICT=seat-takeover cargo +nightly-2026-11-25 fuzz run -s none seat_ecdsa_keygen reproducers/seat_ecdsa_keygen.stranger-keeps-seat
+```
+
 ## Fixed on 2026-12-12, found by the fuzzer
 
 Both were found by `seat_eddsa_keygen` on the tree as it was before 09:50 on
@@ -69,7 +89,7 @@ reach a device before the real device's first message does.
 | file | target | run with | what it shows | state |
 |---|---|---|---|---|
 | `seat_eddsa_keygen.stranger-keeps-seat` | `seat_eddsa_keygen` | `OME_FUZZ_STRICT=seat-takeover` | 2-of-2. The stranger and device 1 exchange all four rounds before the real device 0's first message reaches device 1. Device 1 finishes and holds a key share of a key whose other share the stranger holds. The real device 0 is live and waits for ever. | open; spec 00 §5 (the first sender in a seat is trusted) |
-| `seat_ecdsa_keygen.stranger-keeps-seat` | `seat_ecdsa_keygen` | `OME_FUZZ_STRICT=seat-takeover` | The same for ECDSA key generation, 2-of-2. Written by hand (the fuzzer did not reach it in 150 s at about one input in two seconds). | open; spec 00 §5 |
+| `seat_ecdsa_keygen.stranger-keeps-seat` | `seat_ecdsa_keygen` | `OME_FUZZ_STRICT=seat-takeover` | The same for ECDSA key generation, 2-of-2. Written by hand (at the time the target ran about one input in two seconds, and the fuzzer did not reach it in 150 s). | open; spec 00 §5 |
 | `seat_eddsa_keygen.stranger-gets-seat-blamed` | `seat_eddsa_keygen` | `OME_FUZZ_STRICT=seat-blame` | 2-of-2. The stranger in device 1's seat sends its first message to device 0 and then an altered round-2 message. Device 0 stops with `PartyMisbehaved(1)` (code 101), "opening does not match the round-1 commitment", before the real device 1's first message has reached it. The error names the seat of a device that did nothing wrong. | open; spec 00 §8 "a seat named in an error" (it must never be turned into a ban) |
 | `seat_ecdsa_keygen.stranger-gets-seat-blamed` | `seat_ecdsa_keygen` | `OME_FUZZ_STRICT=seat-blame` | The same for ECDSA key generation, 2-of-2: device 1 stops with `PartyMisbehaved(0)` (code 100), same text. Written by hand. | open; spec 00 §8 |
 

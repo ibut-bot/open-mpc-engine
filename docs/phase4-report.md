@@ -65,6 +65,12 @@ SDK's engine interface. WebAssembly in Node 22 on one Apple-silicon laptop. Medi
 and 5 key generations. All signatures verify. Numbers: [demo/benchmark.json](../demo/benchmark.json).
 Reproduce: `node demo/bench.mjs`.
 
+> **Later (completion round).** The table shows the measurement of this phase. The fixes that
+> followed the inspection of the compiled WebAssembly cost several percent (ECDSA signing 16.2
+> → 17.4 ms, ECDSA key generation 2.64 → 2.87 s, EdDSA signing 4.5 → 4.9 ms);
+> `demo/benchmark.json` holds the newer numbers
+> ([wasm-inspection.md](wasm-inspection.md) §4).
+
 | | open-mpc-engine |
 |---|---|
 | **ECDSA signing**, time for both parties | 16 ms |

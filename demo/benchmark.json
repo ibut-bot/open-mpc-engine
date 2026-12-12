@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-11T14:06:39.768Z",
+  "date": "2026-12-12T02:58:40.566Z",
   "node": "v22.23.4",
   "platform": "darwin arm64",
   "setting": "2-of-3 key, 2 signers, all parties in one process, messages in memory",
@@ -9,7 +9,7 @@
       "ecdsa": {
         "keygen": {
           "runs": 5,
-          "medianMs": 2640.4,
+          "medianMs": 2867.6,
           "messages": 30,
           "bytes": 533184,
           "largestMessage": 88080,
@@ -18,8 +18,8 @@
         },
         "sign": {
           "runs": 30,
-          "medianMs": 16.2,
-          "minMs": 15.5,
+          "medianMs": 17.4,
+          "minMs": 17.2,
           "messages": 6,
           "bytes": 161206,
           "largestMessage": 53651,
@@ -31,7 +31,7 @@
       "eddsa": {
         "keygen": {
           "runs": 5,
-          "medianMs": 7.9,
+          "medianMs": 8.7,
           "messages": 24,
           "bytes": 4302,
           "largestMessage": 303,
@@ -40,8 +40,8 @@
         },
         "sign": {
           "runs": 30,
-          "medianMs": 4.5,
-          "minMs": 4.2,
+          "medianMs": 4.9,
+          "minMs": 4.9,
           "messages": 4,
           "bytes": 636,
           "largestMessage": 159,

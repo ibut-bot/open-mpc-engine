@@ -14,6 +14,22 @@ specification, theorems and checker, 865 generated lines (the Rust code as Lean)
 1,500 lines of proofs about that code. How to build and run it:
 [lean/README.md](../lean/README.md).
 
+**Later, in the completion round of 2026-12-12** (marked "completion round" below; the
+current description of all Lean work is [lean/README.md](../lean/README.md)):
+
+- The project has **no axioms of its own any more**. That the two secp256k1 constants are
+  prime is now proved (`Secp256k1Primes.lean`).
+- **The curve has exactly `q` points**: proved (`Secp256k1Order.lean`). With that, the
+  theorems are stated for the concrete curve and its executable definitions
+  (`Secp256k1Group.lean`), and the theorems about the Rust code end in "the executable ECDSA
+  verifier accepts" (`OmeVerified/Secp256k1.lean`).
+- The assumption about the Rust scalar type (`FieldSpec`) is now tested for `k256::Scalar`
+  against independent big-integer arithmetic. It is still an assumption of the proofs.
+- Three more theorems about the envelope parser (`OmeVerified/Envelope.lean`).
+- The axiom listings have 71 and 42 entries (before: 45 and 30), `lake build` runs 4,852
+  jobs, and `lean/` holds about 2,900 lines of specification and theorems, 865 generated
+  lines and about 1,900 lines of proofs about the generated code.
+
 The work of the assurance round of 2026-12-12 (key generation, multiplication, decoders) is
 marked "added in the assurance round" below. The other results of that round (fuzzing,
 cheating-party tests, the second review and its fixes) are in
@@ -106,6 +122,8 @@ Also proved:
 generic theorem above the answer is Lean's three standard axioms, or fewer, and nothing else;
 the five entries about the concrete curve also name the primality axioms of item 3 below.
 (`AxiomsVerified.lean` does the same for the 30 theorems of §3: standard axioms only.)
+*Completion round:* 71 and 42 entries, and every one of them lists Lean's standard axioms
+only. Item 3 below is no longer an assumption.
 
 The assumptions are in the statements, in plain sight:
 
@@ -119,8 +137,9 @@ The assumptions are in the statements, in plain sight:
    security proof.
 2. **The zero shares sum to zero** and **the Lagrange-weighted shares sum to the key**
    (hypotheses of the BIP32 theorem; the second is `reconstruct_shares`).
-3. For the concrete curve only: **the two secp256k1 constants `p` and `q` are prime.** These
-   are the project's two axioms (`Secp256k1.p_prime`, `q_prime`). They are needed to make
+3. *(Until the completion round; now proved, see the note at the top.)* For the concrete
+   curve only: **the two secp256k1 constants `p` and `q` are prime.** These
+   were the project's two axioms (`Secp256k1.p_prime`, `q_prime`). They are needed to make
    `ZMod p` a field so that Mathlib's curve applies. The executable definitions use them,
    and so do the three small theorems about the concrete curve (`G_on_curve`, `G_ne_zero`,
    `assemble_belongs_to_R`). None of the generic theorems does. A primality certificate
@@ -128,7 +147,9 @@ The assumptions are in the statements, in plain sight:
 
 ### Gaps to know about
 
-- **The generic theorems are not yet instantiated for secp256k1.** That needs one more fact:
+- *(Closed in the completion round: `card_point` proves the group order, by an elementary
+  argument that needs no point counting, and `Secp256k1Group.lean` states the theorems for
+  the curve.)* **The generic theorems are not yet instantiated for secp256k1.** That needs one more fact:
   that the curve's points form a group of order `q`, so scalars mod `q` act on them. It is a
   standard fact, but proving it in Lean means counting the points of the curve, which is a
   project of its own. Today the link between the theorems and the concrete curve is the test
@@ -308,9 +329,10 @@ Found along the way:
   and key share decoders, then `vole.rs`, so that the multiplication theorem is about the
   Rust and not about a model of it.
 - Prove `FieldSpec` for `k256::Scalar`, or test it harder (it is a statement about seven
-  functions of the `k256` crate).
+  functions of the `k256` crate). *Completion round: tested harder
+  (`crates/ome-arith/tests/field_spec_k256.rs`); not proved.*
 - Prove the curve has order `q` (or import such a proof), and instantiate the theorems for
-  secp256k1.
-- Replace the two primality axioms by certificates.
+  secp256k1. *Done in the completion round.*
+- Replace the two primality axioms by certificates. *Done in the completion round.*
 - Extend the spec to the EdDSA key share arithmetic. (Key generation was added in the
   assurance round.)

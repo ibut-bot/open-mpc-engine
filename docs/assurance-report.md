@@ -10,7 +10,7 @@ concept and must not hold real funds before an independent audit.
 
 | # | Step | State |
 |---|---|---|
-| 1 | Fuzz the code that takes bytes from other parties and from storage | Done: 17 targets, about 104 million executions. No panic, hang or wrong result on the final code. On the code as it was before the review fixes the fuzzer found the keygen seat problem on its own (§1) |
+| 1 | Fuzz the code that takes bytes from other parties and from storage | Done: 20 targets (17 in the round, 3 for the bound EdDSA key generation added in the completion round), about 104 million executions. No panic, hang or wrong result on the final code. On the code as it was before the review fixes the fuzzer found the keygen seat problem on its own (§1) |
 | 2 | One cheating-party test for every check the specification requires | Done: 111 checks listed (101 in the round, 10 that came with the fix for finding 8); 107 have a test that violates exactly that check; 4 cannot be reached from outside (§2). No missing or wrong check was found by this step |
 | 3 | Review by readers who had not written the code, against the papers; verify each finding; fix the clear ones with a test | Done: 12 findings, none critical; 9 fixed in code (7 in the round, the last 2 in a follow-up the same day), 3 in the documents (§3) |
 | 4 | Lean: the multiplication is correct for honest parties | Done (on a Lean model of the Rust; see [phase6-report.md](phase6-report.md) §2) |
@@ -33,6 +33,7 @@ panics, hangs, or breaks a rule written into the target.
 | Pure functions | `arith`, `primitives` | numbers, edited real messages | `ome-arith` agrees with second implementations; the proofs, the OT messages and the multiplication message are accepted only unchanged |
 | First contact | `raw_ecdsa_keygen`, `raw_ecdsa_sign`, `raw_eddsa_keygen`, `raw_eddsa_sign` | up to twelve arbitrary messages into a fresh session | no panic; hostile bytes never make a session fail (a keygen may answer with the retryable `Conflict` or `Inconsistent`); afterwards the honest run still completes with the same result |
 | Whole sessions | `net_ecdsa_keygen`, `net_ecdsa_sign`, `net_eddsa_keygen`, `net_eddsa_sign` | a script for an adversary: the relay (reorders, repeats, alters), a cheating party (its messages are altered and sealed again with its own key), or a second session in a party's name | nobody is blamed but a real cheater; whoever finishes holds a correct result, checked by a verifier that is not the engine's (`k256`, `ed25519-dalek`); the relay alone can cause only retryable errors in a keygen and nothing in a signing |
+| Bound EdDSA keygen (added in the completion round) | `raw_eddsa_keygen_bound`, `net_eddsa_keygen_bound`, `seat_eddsa_keygen_bound` | the same scripts; the stranger is a free-standing session or one bound to ECDSA key shares of its own making; the cheating party holds its ECDSA channel key and can alter its first message too | a relay or a stranger never takes a seat, never makes a device report an error, never gets anybody blamed, and all devices finish with the same key; a cheating party is named for a malformed or doubled first message; none of the three limits below is accepted |
 | A stranger in a seat | `seat_ecdsa_keygen`, `seat_eddsa_keygen` | the same, plus a session started by somebody who holds only what the relay holds, in the name of a listed device that is live | once the real device's first message has reached a device, that device never finishes with the stranger and never blames the seat |
 
 **Runs.** About 57 minutes of wall clock, two or three targets at a time, the parsers, pure
@@ -43,6 +44,10 @@ fixes changed was run again after the last fix. The inputs kept by all targets e
 of the lines of `ome-core` and `ome-arith` (4,073 lines, 198 not executed; that figure counts a
 line when any input ran it, honest runs included, so it says the code ran, not that each check
 was attacked).
+
+*Completion round:* about 17 more minutes. 73,000 executions of the three bound targets and
+31,000 of the two ECDSA keygen session targets (575 in the round), some under
+AddressSanitizer, without a finding.
 
 **Result on the final code: nothing.** No panic, no hang, no allocation whose size the attacker
 chooses, no input accepted that should have been refused, no honest party finishing with a
@@ -62,7 +67,9 @@ methods work.
 
 **Three limits remain, and the fuzzer has an input for each.** All three are described in
 `spec/00` §5 and §8. The targets accept them by default and fail on them when asked to
-(`OME_FUZZ_STRICT`), so they stay visible:
+(`OME_FUZZ_STRICT`), so they stay visible. They are limits of the two free-standing key
+generations. The bound EdDSA key generation has none of them: its targets fail on each of
+them whatever the switch says, and no input got there.
 
 | Limit | What happens | Why it is left |
 |---|---|---|
@@ -82,20 +89,22 @@ honest signers refuse it at the new comparison in `assemble`.
 
 **What the fuzzing does not cover.**
 
-- **ECDSA key generation as a whole session.** One run takes two to three seconds in a fuzzing
-  build (almost all of it the base OT), so `net_ecdsa_keygen` and `seat_ecdsa_keygen` got a few
-  hundred executions each, against tens of thousands for their EdDSA twins. Ten of the sixteen
-  ECDSA keygen checks behind the authentication were never made to fail by the fuzzer. They are
-  covered by the cheating-party tests (§2) and, one function at a time, by `primitives`. A
-  session constructor that takes a ready-made OT setup would make these targets about a hundred
-  times faster; it would be a test-only hook in the core and was not added.
-- **The bound EdDSA key generation** (the fix for finding 8, §3), which was written after the
-  fuzzing. The 17 targets still run the free-standing EdDSA key generation, so the three limits
-  above are limits of that kind and of the ECDSA key generation. The bound kind has a test
-  that plays 360 made-up relay schedules against it (reordering, repeats, altered copies,
-  messages of a stranger's own key generations) and requires that no device ever reports an
-  error and all end with the same key; it is not coverage-guided. A fuzz target for it is
-  listed in §6.
+- **Two of the sixteen ECDSA keygen checks behind the authentication.** In the round one
+  whole-session run took two to three seconds (almost all of it the base OT), the two targets
+  made a few hundred executions each, and ten of the sixteen checks were never made to fail by
+  the fuzzer. The completion round added a test-only constructor
+  (`KeygenSession::new_insecure_test_memo`, cargo feature `insecure-test-base-ot-memo`, off by
+  default, enabled only by `fuzz/`). It runs the real base-OT code and every check, but keeps
+  each base-OT computation of the process in a table, so with fixed seeds a run takes 13 to 39
+  ms. The targets went from 0.3 and 0.5 to 39 and 29 executions a second, and inputs the
+  fuzzer found by itself now make fourteen of the sixteen checks fail. The two left are
+  "invalid polynomial commitment" (needs a cheater who lies consistently from round 1) and
+  "the joint public key is the identity" (one cheating party cannot get there). Both have a
+  cheating-party test (§2).
+- **The bound EdDSA key generation: what its three targets leave out.** A stranger who replays
+  recorded messages of another bound key generation of the same devices; a cheating party
+  together with a stranger. (In the round itself this kind had no fuzz target at all, only a
+  test that plays 360 made-up relay schedules against it.)
 - More than three parties; more than one cheater or stranger; a cheater who lies consistently
   over several rounds; messages that are lost for good.
 - The WebAssembly boundary and the TypeScript package.
@@ -340,6 +349,9 @@ What it does not change, and what stays open:
 - With `tssBatching` the SDK starts both keygens together. There is no ECDSA key to bind to yet,
   so the EdDSA keygen is free-standing and has its own window, as before the fix. Closing it
   there needs the SDK to start the EdDSA keygen after the ECDSA one.
+  *Later, in the completion round:* closed without a change to the SDK. The EdDSA session now
+  waits for the device keys and is bound in this order too
+  ([completion-report.md](completion-report.md) §3, C2).
 - The device keys live in the engine object for up to 15 minutes. After a restart between the
   two keygens the vault creation has to start again (the SDK does that anyway).
 - Somebody on the relay can still replay a genuine first message of an earlier attempt and get
@@ -425,12 +437,17 @@ Everything was run again on the final tree, 2026-12-12, after the follow-up fixe
 | Lean axioms | `lake env lean Axioms.lean`, `AxiomsVerified.lean` | 45 and 30 theorems listed. Only Lean's three standard axioms, plus `p_prime` (5 theorems) and `q_prime` (3 of those), which say that the two secp256k1 moduli are prime | fewer theorems, same axioms |
 | Rust against the Lean specification | `cargo test -p ome-core --test lean_vectors`, `lake exe check` | 600 vectors, 0 differences | 600 |
 | Generated Lean is current | `tools/aeneas/translate.sh <tools> --check` | "is the translation of the current Rust source" | – |
-| Fuzz targets | `fuzz/run.sh <target> <seconds>`; the nine saved inputs replayed | every target clean on the code of the round (§1). After the follow-up: the session targets build against the changed core, the nine saved inputs replay as documented, and five session targets ran clean for one more minute each. They exercise the free-standing EdDSA keygen, not the bound one | – |
+| Fuzz targets | `fuzz/run.sh <target> <seconds>`; the nine saved inputs replayed | every target clean on the code of the round (§1). After the follow-up: the session targets build against the changed core, the nine saved inputs replay as documented, and five session targets ran clean for one more minute each. Since the completion round three more targets exercise the bound EdDSA keygen as well | – |
 
 Nothing is committed. `cargo fmt --check` was not part of the checks: the code base has never
 been formatted with rustfmt's defaults (it uses longer lines) and has no `rustfmt.toml`.
 
 ## 6. What is still open
+
+This is the list as it stood at the end of this round. The
+[completion round](completion-report.md) took up the points 1 to 6: it decided 1 and 3, closed
+the `tssBatching` part of 2, the fuzzing parts of 2 and 6 and the question of 5, and left 4
+and 7 for the audit. Its own list of open points (§6 there) is the current one.
 
 For the audit, in addition to [audit-scope.md](audit-scope.md):
 
@@ -438,15 +455,18 @@ For the audit, in addition to [audit-scope.md](audit-scope.md):
    the key share.
 2. Trust on first use in key generation as such (spec 00 §5), and the EdDSA keygen's own
    window when the SDK's `tssBatching` option is on (finding 8). The bound EdDSA keygen is new
-   code that no second reader has seen, and it has no fuzz target yet.
+   code that no second reader has seen; it has three fuzz targets since the completion round
+   (§1), which found nothing.
 3. `ρ = 2` or `ρ = 1` (finding 10).
 4. The OT extension is not the paper's exact construction (already the main audit item). The
    reviewers judged it from first principles only.
 5. A key generation can end with a key share on some devices and an error on others (§1,
    `keygen-partial`). The engine cannot prevent it; whether the SDK waits for every device
    before it shows an address was not checked in this round.
-6. Whole-session fuzzing of the ECDSA key generation is thin, because one run takes seconds
-   (§1). A test-only way to start a session from a ready-made OT setup would fix that.
+6. Whole-session fuzzing of the ECDSA key generation was thin, because one run took seconds.
+   The completion round added a test-only hook (§1); fourteen of the sixteen checks are now
+   made to fail by fuzzer inputs. Left: a cheater who lies consistently from the first round,
+   which the harness does not model.
 7. Everything a model cannot do for itself: an independent reading by people, timing
    measurements on real devices, and the security argument for the deviations listed in the
    specifications.

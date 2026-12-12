@@ -5,7 +5,8 @@
 
 use crate::session::Session;
 use crate::verify;
-use crate::wire::{round_from_attempt, Channel, EcdsaShareView, EddsaShareView};
+use crate::wire::{round_from_attempt, seal_as_sender, seal_container, Channel, EcdsaShareView, EddsaShareView};
+use ome_core::codec::Writer;
 use ome_core::bip32::{derive, parse_path};
 use ome_core::ecdsa::base_ot::BASE_OTS;
 use ome_core::ecdsa::dlog_proof::{CH_LEN, REPS};
@@ -15,10 +16,10 @@ use ome_core::ecdsa::keygen::KeygenSession;
 use ome_core::ecdsa::ot_ext::ROW_BYTES;
 use ome_core::ecdsa::sign_session::SignSession;
 use ome_core::eddsa::{EddsaKeygenSession, EddsaKeyshare, EddsaSignSession};
-use ome_core::group::{mul_g, point_from_bytes, point_to_bytes, scalar_from_bytes, Point, Scalar};
+use ome_core::group::{mul_g, point_from_bytes, point_to_bytes, scalar_from_bytes, scalar_to_bytes, Point, Scalar};
 use ome_core::hash::h;
-use ome_core::keyshare::EcdsaKeyshare;
-use ome_core::poly::{interpolate_points_at_zero, lagrange_at_zero};
+use ome_core::keyshare::{EcdsaKeyshare, OT_PAIR_LEN};
+use ome_core::poly::{eval_point, interpolate_points_at_zero, lagrange_at_zero, poly_eval};
 use ome_core::prg::Prg;
 use ome_core::setup::{psid, KeygenSetup, SignSetup, KIND_ECDSA_KEYGEN, KIND_ECDSA_SIGN, KIND_EDDSA_KEYGEN, KIND_EDDSA_SIGN};
 use std::sync::OnceLock;
@@ -28,10 +29,20 @@ pub struct Common {
     pub channel: Channel,
     /// Session names in wire order.
     pub names: Vec<String>,
-    /// Channel keys of the honest parties, in wire order.
+    /// The channel keys that seal and authenticate the messages of the honest
+    /// parties, in wire order.
     pub chan_sk: Vec<Scalar>,
     pub chan_pk: Vec<Point>,
+    /// Key generation: the channel key that a finished key share must record
+    /// for each device. The same as `chan_pk`, except in a bound key
+    /// generation: there the messages run on the keys of the earlier ceremony
+    /// and the key share records a fresh key.
+    pub share_pk: Vec<Point>,
     pub keygen: bool,
+    /// A key generation whose every round, the first included, is
+    /// authenticated with the channel keys of an earlier key generation
+    /// (spec 04 §2.5). Nothing a stranger sends is then a message at all.
+    pub bound: bool,
     pub threshold: usize,
 }
 
@@ -84,8 +95,19 @@ pub trait Proto: 'static {
     /// `extra == 0`: the session of the party at `wire`. Any other value: one
     /// more session object in that party's name, with another seed.
     fn session(w: &Self::W, wire: usize, extra: u8) -> Self::S;
-    /// The channel key the session object `session(w, wire, extra)` uses.
+    /// The channel key the session object `session(w, wire, extra)` uses to
+    /// seal and authenticate what it sends.
     fn chan_sk(w: &Self::W, wire: usize, extra: u8) -> Scalar;
+    /// Key generation: the `extra` value of a session that a stranger runs in
+    /// a party's name (somebody who holds only what the relay holds).
+    /// `flags` is the fourth byte of the script.
+    fn stranger(_flags: u8) -> u8 {
+        1
+    }
+    /// The session id of rounds 2 and later, given `H("sid", psid, attempts)`.
+    fn sid(_w: &Self::W, base: [u8; 32]) -> [u8; 32] {
+        base
+    }
     /// Layout of the plaintext of a round's message.
     fn fields(w: &Self::W, round: u8, broadcast: bool) -> Vec<Field>;
     /// Valid Ed25519 points a cheater may substitute (EdDSA only).
@@ -120,6 +142,8 @@ const TAG_ECDSA_KEYGEN: u8 = 1;
 const TAG_ECDSA_SIGN: u8 = 2;
 const TAG_EDDSA_KEYGEN: u8 = 3;
 const TAG_EDDSA_SIGN: u8 = 4;
+const TAG_EDDSA_KEYGEN_BOUND: u8 = 5;
+const TAG_DEALER: u8 = 8;
 const TAG_FIXTURE: u8 = 9;
 
 /// The channel key of a key generation session made from `seed`. Mirrors the
@@ -190,8 +214,10 @@ fn keygen_world(eddsa: bool, variant: u8) -> KeygenWorld {
             channel: Channel { kind, psid: session_psid, n, round1_sealed: false },
             names: ids,
             chan_sk,
+            share_pk: chan_pk.clone(),
             chan_pk,
             keygen: true,
+            bound: false,
             threshold: t as usize,
         },
         setup,
@@ -261,14 +287,33 @@ fn subsets(n: usize, t: usize) -> Vec<Vec<u8>> {
     out
 }
 
+/// `OME_FUZZ_REAL_BASE_OT=1`: the ECDSA key generation targets run the
+/// ordinary session (`KeygenSession::new`), which computes every base OT every
+/// time: about a hundred times slower. For checking a finding without the
+/// test hook.
+fn real_base_ot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OME_FUZZ_REAL_BASE_OT").is_ok())
+}
+
+/// `OME_FUZZ_SELFTEST=stranger-has-keys`: a self-test of the bound EdDSA key
+/// generation targets. The "stranger" is given the real device's ECDSA keys,
+/// which a stranger never has. Its first message is then authentic, devices
+/// answer with `Conflict`, and `seat_eddsa_keygen_bound` must fail. It shows
+/// that the target's rules can fail; never set it for a fuzzing run.
+fn stranger_has_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OME_FUZZ_SELFTEST").is_ok_and(|v| v == "stranger-has-keys"))
+}
+
 pub struct EcdsaKeygen;
 
 impl Proto for EcdsaKeygen {
     type S = KeygenSession;
     type W = KeygenWorld;
     const NAME: &'static str = "ecdsa-keygen";
-    // 2-of-2 and 2-of-3; 3-of-3 costs too much per run with the real base OT.
-    const VARIANTS: u8 = 2;
+    // 2-of-2, 2-of-3 and 3-of-3.
+    const VARIANTS: u8 = 3;
 
     fn world(variant: u8) -> &'static KeygenWorld {
         static W: [OnceLock<KeygenWorld>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
@@ -278,7 +323,18 @@ impl Proto for EcdsaKeygen {
         &w.common
     }
     fn session(w: &KeygenWorld, wire: usize, extra: u8) -> KeygenSession {
-        KeygenSession::new(&w.setup, &w.common.names[wire], &seed(w.tag, w.variant, wire, extra)).expect("keygen session")
+        let name = &w.common.names[wire];
+        let s = seed(w.tag, w.variant, wire, extra);
+        // The core's test hook (cargo feature `insecure-test-base-ot-memo`):
+        // the same session, with the same checks, except that a base-OT
+        // computation this process has done before is looked up and not done
+        // again. The seeds here are fixed, so almost everything is found.
+        if real_base_ot() {
+            KeygenSession::new(&w.setup, name, &s)
+        } else {
+            KeygenSession::new_insecure_test_memo(&w.setup, name, &s)
+        }
+        .expect("keygen session")
     }
     fn chan_sk(w: &KeygenWorld, wire: usize, extra: u8) -> Scalar {
         keygen_chan_sk(&seed(w.tag, w.variant, wire, extra))
@@ -398,14 +454,22 @@ impl Proto for EddsaKeygen {
     }
 
     fn check(w: &KeygenWorld, finished: &[(usize, Vec<u8>)], _identical: bool) -> Result<(), String> {
-        let t = w.common.threshold;
+        eddsa_keygen_check(&w.common, finished)
+    }
+}
+
+/// What the EdDSA key shares of the parties that finished must satisfy, in a
+/// free-standing key generation and in a bound one.
+fn eddsa_keygen_check(c: &Common, finished: &[(usize, Vec<u8>)]) -> Result<(), String> {
+    {
+        let t = c.threshold;
         let mut shares = Vec::new();
         for (wire, bytes) in finished {
             let ks = EddsaKeyshare::from_bytes(bytes).map_err(|e| format!("party {wire}: its own key share does not load: {e}"))?;
             if ks.to_bytes().map_err(|e| e.to_string())? != *bytes {
                 return Err(format!("party {wire}: key share does not re-encode to the same bytes"));
             }
-            if ks.my_index as usize != *wire || ks.threshold as usize != t || ks.party_ids != w.common.names {
+            if ks.my_index as usize != *wire || ks.threshold as usize != t || ks.party_ids != c.names {
                 return Err(format!("party {wire}: key share has the wrong index, threshold or party list"));
             }
             shares.push((*wire, ks));
@@ -422,7 +486,7 @@ impl Proto for EddsaKeygen {
         }
         // t of the finished shares sign, and the signature verifies under the key.
         if shares.len() >= t {
-            let signers: Vec<String> = shares[..t].iter().map(|(wire, _)| w.common.names[*wire].clone()).collect();
+            let signers: Vec<String> = shares[..t].iter().map(|(wire, _)| c.names[*wire].clone()).collect();
             let message = b"signed with freshly generated shares".to_vec();
             let setup = SignSetup {
                 kind: KIND_EDDSA_SIGN,
@@ -461,6 +525,212 @@ impl Proto for EddsaKeygen {
             verify::eddsa_signature(&sig, &message, &first.public_key).map_err(|e| format!("signature made with the new shares: {e}"))?;
         }
         Ok(())
+    }
+}
+
+// ------------------------------------------ EdDSA key generation, bound
+
+/// ECDSA key shares as a trusted dealer would hand them out, with fixed
+/// values. What a bound EdDSA key generation reads from an ECDSA key share is
+/// the key id, the public key, the threshold, the party list and the channel
+/// keys, and those are as in a share from a real key generation. The OT setup
+/// is zeros of the right size (the EdDSA key generation never looks at it).
+fn dealt_ecdsa_shares(tag: u8, t: usize, ids: &[String]) -> Vec<EcdsaKeyshare> {
+    let n = ids.len();
+    let mut prg = Prg::from_seed(&seed(TAG_DEALER, tag, 0, 0));
+    let coeffs: Vec<Scalar> = (0..t).map(|_| prg.nonzero_scalar()).collect();
+    let channel: Vec<Scalar> = (0..n).map(|_| prg.nonzero_scalar()).collect();
+    let key_id = prg.bytes32();
+    let chain_code = prg.bytes32();
+    let shares: Vec<Scalar> = (0..n).map(|i| poly_eval(&coeffs, &eval_point(i as u8))).collect();
+    let point = |s: &Scalar| point_to_bytes(&mul_g(s)).expect("non-identity point");
+    (0..n)
+        .map(|me| {
+            // The layout of spec 03 (curve 0x01).
+            let mut b = Writer::new();
+            b.bytes(&key_id);
+            b.u8(t as u8);
+            b.u8(n as u8);
+            b.u8(me as u8);
+            for id in ids {
+                b.party_id(id);
+            }
+            b.bytes(&point(&coeffs[0]));
+            b.bytes(&chain_code);
+            b.bytes(&scalar_to_bytes(&shares[me]));
+            for s in &shares {
+                b.bytes(&point(s));
+            }
+            b.bytes(&scalar_to_bytes(&channel[me]));
+            for s in &channel {
+                b.bytes(&point(s));
+            }
+            for k in 0..n {
+                b.bytes(&if k == me { [0u8; 32] } else { [0x33; 32] });
+            }
+            b.bytes32(&vec![0u8; (n - 1) * OT_PAIR_LEN]);
+            EcdsaKeyshare::from_bytes(&seal_container(1, &b.into_vec())).expect("harness out of date: layout of an ECDSA key share")
+        })
+        .collect()
+}
+
+/// The channel secret key in an ECDSA key share.
+fn channel_sk_of(share: &EcdsaKeyshare) -> Scalar {
+    let bytes = share.to_bytes().expect("stored form");
+    let view = EcdsaShareView::parse(&bytes).expect("harness out of date: layout of an ECDSA key share");
+    let sk = scalar_from_bytes(&view.channel_sk).expect("scalar");
+    assert!(mul_g(&sk) == share.channel_pks[share.my_index as usize], "harness out of date: key share layout");
+    sk
+}
+
+pub struct BoundWorld {
+    pub common: Common,
+    pub setup: Vec<u8>,
+    /// The vault's ECDSA key shares, one per device, in wire order.
+    ecdsa: &'static [EcdsaKeyshare],
+    /// ECDSA key shares of a stranger's own making, for the same party names
+    /// and threshold: another key, other channel keys.
+    foreign: Vec<EcdsaKeyshare>,
+    foreign_sk: Vec<Scalar>,
+    /// `key id ‖ public key` of the vault's ECDSA key; part of the session id.
+    tie: Vec<u8>,
+    variant: u8,
+}
+
+/// `(threshold, parties, ECDSA key shares from a real key generation)` of the
+/// variants of the bound key generation. The first three get their ECDSA key
+/// shares from a dealer (no cost); the last one uses the shares that the real
+/// ECDSA key generation of [`ecdsa_fixture`] made.
+const BOUND_SHAPES: [(u8, usize, bool); 4] = [(2, 2, false), (2, 3, false), (3, 3, false), (2, 3, true)];
+
+/// `extra` values of the session objects of the bound key generation.
+const BOUND_RESTART: u8 = 1;
+const BOUND_STRANGER_FREE: u8 = 2;
+const BOUND_STRANGER_OWN_SHARES: u8 = 3;
+
+fn bound_world(variant: u8) -> BoundWorld {
+    let (t, n, real) = BOUND_SHAPES[variant as usize];
+    let ids = names(n);
+    let ecdsa: &'static [EcdsaKeyshare] =
+        if real { ecdsa_fixture() } else { Box::leak(Box::new(dealt_ecdsa_shares(0x10 + variant, t as usize, &ids))) };
+    let foreign = dealt_ecdsa_shares(0x20 + variant, t as usize, &ids);
+    // The SDK hands the ECDSA keygen setup to both key generations.
+    let setup = KeygenSetup { kind: KIND_ECDSA_KEYGEN, instance_id: [0xB0 + variant; 32], threshold: t, key_id: None, party_ids: ids.clone() }
+        .encode()
+        .expect("keygen setup");
+    let session_psid = h("ed/kg/psid", &[&psid(&setup)]);
+    let mut tie = ecdsa[0].key_id.to_vec();
+    tie.extend_from_slice(&point_to_bytes(&ecdsa[0].public_key).expect("public key"));
+    let w = BoundWorld {
+        common: Common {
+            // The first round is authenticated like every other one.
+            channel: Channel { kind: KIND_EDDSA_KEYGEN, psid: session_psid, n, round1_sealed: true },
+            names: ids,
+            // What seals and authenticates: the channel keys of the ECDSA ceremony.
+            chan_sk: ecdsa.iter().map(channel_sk_of).collect(),
+            chan_pk: ecdsa[0].channel_pks.clone(),
+            // What the EdDSA key share records: the fresh key inside the first message.
+            share_pk: (0..n).map(|wire| mul_g(&keygen_chan_sk(&seed(TAG_EDDSA_KEYGEN_BOUND, variant, wire, 0)))).collect(),
+            keygen: true,
+            bound: true,
+            threshold: t as usize,
+        },
+        setup,
+        ecdsa,
+        foreign_sk: foreign.iter().map(channel_sk_of).collect(),
+        foreign,
+        tie,
+        variant,
+    };
+    // The harness's idea of the two kinds of channel key and of how the first
+    // message is authenticated must be the core's.
+    for wire in 0..n {
+        let first = <EddsaKeygenBound as Proto>::session(&w, wire, 0).out().expect("round-1 message");
+        let env = ome_core::envelope::Envelope::decode(&first.body).expect("envelope");
+        assert_eq!(env.psid, w.common.channel.psid, "harness out of date: session id");
+        assert_eq!(env.kind, KIND_EDDSA_KEYGEN, "harness out of date: envelope kind");
+        assert_eq!(&env.payload[..33], &point_to_bytes(&w.common.share_pk[wire]).unwrap()[..], "harness out of date: fresh channel key");
+        let again = seal_as_sender(
+            &w.common.channel,
+            &w.common.chan_sk[wire],
+            &w.common.chan_pk,
+            &[0u8; 32],
+            1,
+            wire as u8,
+            ome_core::envelope::BROADCAST,
+            &env.attempt,
+            &env.payload,
+        )
+        .expect("seal");
+        assert!(again == first.body, "harness out of date: how the first message of a bound key generation is authenticated");
+    }
+    w
+}
+
+/// EdDSA key generation bound to the devices of the vault's ECDSA key
+/// (spec 04 §2.5): every round runs on the ECDSA ceremony's channel keys.
+pub struct EddsaKeygenBound;
+
+impl Proto for EddsaKeygenBound {
+    type S = EddsaKeygenSession;
+    type W = BoundWorld;
+    const NAME: &'static str = "eddsa-keygen-bound";
+    const VARIANTS: u8 = 4;
+
+    fn world(variant: u8) -> &'static BoundWorld {
+        static W: [OnceLock<BoundWorld>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+        W[variant as usize].get_or_init(|| bound_world(variant))
+    }
+    fn common(w: &BoundWorld) -> &Common {
+        &w.common
+    }
+    fn session(w: &BoundWorld, wire: usize, extra: u8) -> EddsaKeygenSession {
+        let name = &w.common.names[wire];
+        let s = seed(TAG_EDDSA_KEYGEN_BOUND, w.variant, wire, extra);
+        match extra {
+            // The device; or the same device once more, after a restart.
+            0 | BOUND_RESTART => EddsaKeygenSession::new_bound(&w.setup, name, &s, &w.ecdsa[wire].device_keys()),
+            // A stranger: a free-standing key generation in the device's name,
+            BOUND_STRANGER_FREE => EddsaKeygenSession::new(&w.setup, name, &s),
+            // or one bound to ECDSA key shares that the stranger made itself.
+            _ => EddsaKeygenSession::new_bound(&w.setup, name, &s, &w.foreign[wire].device_keys()),
+        }
+        .expect("keygen session")
+    }
+    fn chan_sk(w: &BoundWorld, wire: usize, extra: u8) -> Scalar {
+        match extra {
+            0 | BOUND_RESTART => w.common.chan_sk[wire],
+            BOUND_STRANGER_FREE => keygen_chan_sk(&seed(TAG_EDDSA_KEYGEN_BOUND, w.variant, wire, extra)),
+            _ => w.foreign_sk[wire],
+        }
+    }
+    fn stranger(flags: u8) -> u8 {
+        if stranger_has_keys() {
+            return BOUND_RESTART;
+        }
+        if flags & 2 == 0 {
+            BOUND_STRANGER_FREE
+        } else {
+            BOUND_STRANGER_OWN_SHARES
+        }
+    }
+    fn sid(w: &BoundWorld, base: [u8; 32]) -> [u8; 32] {
+        h("ed/kg/sid/bound", &[&base, &w.tie])
+    }
+    fn fields(w: &BoundWorld, round: u8, broadcast: bool) -> Vec<Field> {
+        keygen_fields(true, w.common.threshold, round, broadcast)
+    }
+    fn ed_points(_w: &BoundWorld) -> Vec<[u8; 32]> {
+        let shares = eddsa_fixture();
+        let mut out = vec![shares[0].public_key];
+        out.extend_from_slice(&shares[0].verifying_shares);
+        out
+    }
+    fn seat_key(result: &[u8], wire: usize) -> Option<[u8; 33]> {
+        EddsaShareView::parse(result)?.channel_pks.get(wire).copied()
+    }
+    fn check(w: &BoundWorld, finished: &[(usize, Vec<u8>)], _identical: bool) -> Result<(), String> {
+        eddsa_keygen_check(&w.common, finished)
     }
 }
 
@@ -573,8 +843,10 @@ fn sign_world(eddsa: bool, variant: u8) -> SignWorld {
             channel: Channel { kind, psid: psid(&setup), n: ids.len(), round1_sealed: true },
             names: ids,
             chan_sk: sks,
+            share_pk: pks.clone(),
             chan_pk: pks,
             keygen: false,
+            bound: false,
             threshold: 2,
         },
         setup,

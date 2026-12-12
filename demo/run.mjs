@@ -247,6 +247,9 @@ const main = async () => {
   check('all devices list the same three signers', allEqual(kg.vaults.map(v => [...v.signers].sort())) && first.signers.length === devices.length)
   check('every device holds a different key share name', new Set(kg.vaults.map(v => v.localPartyId)).size === devices.length)
   check('key shares are in the open-mpc-engine format', kg.vaults.every(v => v.keyShares.ecdsa.magic === 'OMEK' && v.keyShares.eddsa.magic === 'OMEK'))
+  say(`   vault fingerprint ${first.fingerprint}`)
+  check('all devices show the same vault fingerprint (what people compare before they use a vault)',
+    /^(\d{5} ){7}\d{5}$/.test(first.fingerprint) && allEqual(kg.vaults.map(v => v.fingerprint)))
 
   say(`\n3. Signing: ${quick ? 'three pairs of devices sign one transaction each' : 'every pair of devices signs an ETH, a BTC and a SOL transaction'} (never broadcast)`)
   const verify = await loadVerifiers(sdkDir)

@@ -58,6 +58,16 @@ By family: Cosmos 38 cases on 9 chains, EVM 21 on 13, Tron 9, UTXO 8 on 6 (14 si
 Solana 4, Ripple 3, TON 3, Bittensor 2, Cardano 2, Near 2, Polkadot 2, Sui 1.
 79 cases use ECDSA, 16 EdDSA.
 
+> **Later (completion round).** Check 4 now exists for every family: **95 of the 95 valid
+> cases are confirmed by a second implementation**, 0 rest on checks 1 to 3 only, and the file
+> has 101 tests (99 cases, the test that pins the corpus, and a summary that counts from what
+> ran). 49 of the 63 added cases use a library of the chain's own ecosystem (cosmjs,
+> ripple-binary-codec, @ton/core, @polkadot/types, @mysten/sui); 14 (Tron, NEAR, Cardano,
+> Zcash version 5) follow the chain's published rule by hand, because no such library is
+> installed. Every check 4 is also given the transaction with single bits flipped and must
+> reject it. What was found on the way, and the limits, are in the
+> [completion report](completion-report.md) §2.4.
+
 The 4 not applicable:
 
 - `qbtc` uses ML-DSA, a post-quantum scheme this engine does not implement. The SDK does not
@@ -76,7 +86,7 @@ The 4 not applicable:
 - For 63 of the 95 cases (Cosmos family, Tron, Ripple, TON, Sui, Polkadot, Cardano, Near,
   Bittensor, Zcash) there is no second implementation of the chain's rules in the test. For
   those, "valid" rests on WalletCore's own check plus the signature check with a second
-  library.
+  library. *(No longer true: closed in the completion round, see the note above.)*
 - The relay in this test is in-memory. The real relay is exercised by the Phase 4 demo, for
   ETH, BTC and SOL only.
 

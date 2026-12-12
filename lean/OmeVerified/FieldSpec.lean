@@ -12,7 +12,11 @@ the same operation in `K`.
 
 For the type used in production (`k256::Scalar`, glue in
 `crates/ome-arith/src/k256_impl.rs`) this statement is NOT proved here. It is
-the remaining assumption about the `k256` crate.
+the remaining assumption about the `k256` crate. It is tested, law by law, on
+edge values and random values against big-integer arithmetic written in the
+test itself: `crates/ome-arith/tests/field_spec_k256.rs`. A test, not a proof.
+(`K` is then `ZMod q` for the secp256k1 group order `q`, which is a field
+because `q` is prime: `OmeSpec/Secp256k1Primes.lean`.)
 -/
 import OmeArith
 import Mathlib.Algebra.Field.Basic

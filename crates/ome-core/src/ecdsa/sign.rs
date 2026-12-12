@@ -19,6 +19,7 @@ use crate::hash::{commit, eq32, h};
 use crate::keyshare::EcdsaKeyshare;
 use crate::poly::lagrange_at_zero;
 use crate::setup::{SignSetup, KIND_ECDSA_SIGN};
+use zeroize::Zeroizing;
 
 /// Public data of one signing session, identical for every honest signer.
 pub struct SignContext {
@@ -191,8 +192,10 @@ pub fn round2_to_peer(
     ot_as_alice: &EoteSender,
 ) -> Result<Round2ToPeer, Error> {
     let vsid = vole_sid(&ctx.sid, peer_wire, my_wire);
-    let inputs: [Scalar; ELL] = [*r, *sk];
+    // Wiped on every exit: `inputs` is a copy of the instance key and the key share term.
+    let inputs: Zeroizing<[Scalar; ELL]> = Zeroizing::new([*r, *sk]);
     let (c, vole) = alice_multiply(&vsid, g, &inputs, a_hat, ot_as_alice)?;
+    let c = Zeroizing::new(c);
     let msg = PeerRound2 {
         vole,
         r_point: mul_g(r),

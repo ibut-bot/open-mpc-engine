@@ -5,7 +5,9 @@ import { secp256k1 } from '@noble/curves/secp256k1.js'
 import type { MpcKeyshare, MpcSession } from '@vultisig/mpc-types'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { OmeError, OmeErrorCode, OpenMpcEngine } from '../src/index.js'
+import { OmeEcdsaKeyshare, OmeEddsaKeyshare, OmeError, OmeErrorCode, OpenMpcEngine } from '../src/index.js'
+// The core itself, for the tests that play somebody who does not go through the engine.
+import * as core from '../src/wasm/ome_wasm.js'
 import { drain, keygen, pump, pumpRest, pumpUntil, sign, type Traffic } from './helpers.js'
 
 const engine = new OpenMpcEngine()
@@ -443,33 +445,39 @@ describe('EdDSA (Ed25519, FROST) through the MpcEngine interface', () => {
     expect(codeOf(() => eddsaC.finish())).toBe(OmeErrorCode.State)
   })
 
-  it('early EdDSA messages of a failed attempt are not fed to the next attempt', async () => {
+  it('an early EdDSA message of an attempt that was given up does not disturb the next attempt', async () => {
     const setup = engine.dkls.keygenSetup(undefined, 2, ['retry-a', 'retry-b'])
-    // First attempt: "a" sees an early EdDSA message of "b", then the attempt is given up.
-    const ecdsaA1 = (await engine.dkls.createKeygenSession(setup, 'retry-a')) as MpcSession<MpcKeyshare>
+    // First attempt: "b" has its ECDSA key and starts the EdDSA keygen. "a"
+    // sees that message while it is still in the ECDSA keygen, then the
+    // attempt is given up: "a" never takes its key share.
+    const first = new Map([
+      ['retry-a', (await engine.dkls.createKeygenSession(setup, 'retry-a')) as MpcSession<MpcKeyshare>],
+      ['retry-b', (await engine.dkls.createKeygenSession(setup, 'retry-b')) as MpcSession<MpcKeyshare>],
+    ])
+    pump(first)
+    await first.get('retry-b')!.finish()
     const eddsaB1 = (await engine.schnorr.createKeygenSession(setup, 'retry-b')) as MpcSession<MpcKeyshare>
-    expect(ecdsaA1.inputMessage(drain(eddsaB1)[0]!.body)).toBe(false)
-    ecdsaA1.free?.()
+    const stale = drain(eddsaB1)
+    expect(stale).toHaveLength(1)
+    expect(first.get('retry-a')!.inputMessage(stale[0]!.body)).toBe(false)
+    first.get('retry-a')!.free?.()
+    eddsaB1.free?.()
     // Second attempt on the same setup (the SDK's retry loop reuses the setup).
-    const ecdsaA2 = (await engine.dkls.createKeygenSession(setup, 'retry-a')) as MpcSession<MpcKeyshare>
-    const ecdsaB2 = (await engine.dkls.createKeygenSession(setup, 'retry-b')) as MpcSession<MpcKeyshare>
-    pump(new Map([
-      ['retry-a', ecdsaA2],
-      ['retry-b', ecdsaB2],
-    ]))
-    // Neither device has taken its ECDSA key share with `finish()`, so the
-    // EdDSA keygen is not bound to the ECDSA key. That is the kind of EdDSA
-    // keygen in which a stale first message does harm (a bound one drops it:
-    // it carries the channel keys of the older ECDSA attempt).
+    const second = new Map([
+      ['retry-a', (await engine.dkls.createKeygenSession(setup, 'retry-a')) as MpcSession<MpcKeyshare>],
+      ['retry-b', (await engine.dkls.createKeygenSession(setup, 'retry-b')) as MpcSession<MpcKeyshare>],
+    ])
+    pump(second)
+    for (const [, session] of second) await session.finish()
     const eddsaA = (await engine.schnorr.createKeygenSession(setup, 'retry-a')) as MpcSession<MpcKeyshare>
     const eddsaB2 = (await engine.schnorr.createKeygenSession(setup, 'retry-b')) as MpcSession<MpcKeyshare>
-    expect(engine.eddsaKeygenMode(setup, 'retry-a')).toBe('free')
-    expect(engine.eddsaKeygenMode(setup, 'retry-b')).toBe('free')
+    // Even handed to the new session by hand, the stale message does nothing:
+    // it was sealed with the channel keys of the ECDSA attempt that was given up.
+    expect(eddsaA.inputMessage(stale[0]!.body)).toBe(false)
     pump(new Map([
       ['retry-a', eddsaA],
       ['retry-b', eddsaB2],
     ]))
-    // With the stale message fed first, this would be a `Conflict`.
     const a = await eddsaA.finish()
     const b = await eddsaB2.finish()
     expect(Buffer.from(a.publicKey())).toEqual(Buffer.from(b.publicKey()))
@@ -480,19 +488,27 @@ describe('EdDSA (Ed25519, FROST) through the MpcEngine interface', () => {
     const otherSetup = engine.dkls.keygenSetup(undefined, 2, ['room-a', 'room-b', 'room-c'])
     const ecdsaA = (await engine.dkls.createKeygenSession(setup, 'room-a')) as MpcSession<MpcKeyshare>
     const ecdsaB = (await engine.dkls.createKeygenSession(setup, 'room-b')) as MpcSession<MpcKeyshare>
-    // 100 EdDSA keygen messages that belong to other ceremonies arrive first.
+    // 100 EdDSA keygen messages that belong to other ceremonies arrive first
+    // (more than the engine keeps for one ceremony).
     for (let k = 0; k < 100; k++) {
-      const foreign = (await engine.schnorr.createKeygenSession(otherSetup, 'room-b')) as MpcSession<MpcKeyshare>
-      expect(ecdsaA.inputMessage(drain(foreign)[0]!.body)).toBe(false)
-      foreign.free?.()
+      const foreign = new core.EddsaKeygenSession(otherSetup, 'room-b')
+      const message = foreign.outputMessage()!
+      expect(ecdsaA.inputMessage(message.body)).toBe(false)
+      message.free()
+      foreign.free()
     }
-    // Then the genuine early message, which "a" will never be given again.
-    const eddsaB = (await engine.schnorr.createKeygenSession(setup, 'room-b')) as MpcSession<MpcKeyshare>
-    expect(ecdsaA.inputMessage(drain(eddsaB)[0]!.body)).toBe(false)
-    pump(new Map([
+    const ecdsa = new Map([
       ['room-a', ecdsaA],
       ['room-b', ecdsaB],
-    ]))
+    ])
+    // "b" is fast: it has its ECDSA key and starts the EdDSA keygen while "a"
+    // is still in the ECDSA keygen. "a" will never be given that message again.
+    const onTheWay = pumpUntil(ecdsa, 'room-b')
+    await ecdsaB.finish()
+    const eddsaB = (await engine.schnorr.createKeygenSession(setup, 'room-b')) as MpcSession<MpcKeyshare>
+    expect(ecdsaA.inputMessage(drain(eddsaB)[0]!.body)).toBe(false)
+    pumpRest(ecdsa, onTheWay, ['room-a'])
+    await ecdsaA.finish()
     const eddsaA = (await engine.schnorr.createKeygenSession(setup, 'room-a')) as MpcSession<MpcKeyshare>
     pump(new Map([
       ['room-a', eddsaA],
@@ -605,15 +621,20 @@ describe('a vault\'s EdDSA keygen is bound to the devices of its ECDSA key', () 
   /**
    * Somebody who holds only what the relay holds: the setup. It runs EdDSA
    * keygen sessions of its own in the names of the devices and gets their
-   * messages delivered to the device `victim`.
+   * messages delivered to the device `victim`. It does not use the engine,
+   * which never runs a free-standing EdDSA keygen on a vault's setup, but
+   * the core underneath, which anybody can call.
    */
-  const strangersMessages = async (setup: Uint8Array, names: string[], victim: string): Promise<Uint8Array[]> => {
-    const stranger = new OpenMpcEngine()
-    await stranger.initialize()
-    const sessions = await create('schnorr', setup, names.filter(name => name !== victim), stranger)
+  const strangersMessages = (setup: Uint8Array, names: string[], victim: string): Uint8Array[] => {
     const messages: Uint8Array[] = []
-    for (const [, session] of sessions) {
-      for (const message of drain(session)) if (message.receivers.includes(victim)) messages.push(message.body)
+    for (const name of names.filter(name => name !== victim)) {
+      const session = new core.EddsaKeygenSession(setup, name)
+      expect(session.isBound()).toBe(false)
+      for (let message = session.outputMessage(); message; message = session.outputMessage()) {
+        if (message.receivers.includes(victim)) messages.push(message.body)
+        message.free()
+      }
+      session.free()
     }
     expect(messages).toHaveLength(names.length - 1)
     return messages
@@ -625,7 +646,7 @@ describe('a vault\'s EdDSA keygen is bound to the devices of its ECDSA key', () 
   ])('SDK default order, $names: a stranger on the relay cannot take a seat or stop the keygen', async ({ threshold, names }) => {
     const setup = engine.dkls.keygenSetup(undefined, threshold, names)
     await ecdsaKeygen(setup, names)
-    const forged = await strangersMessages(setup, names, names[0]!)
+    const forged = strangersMessages(setup, names, names[0]!)
     const sessions = await create('schnorr', setup, names)
     for (const name of names) expect(engine.eddsaKeygenMode(setup, name)).toBe('bound')
     // The stranger is first, as in the attack of the second review (finding 8).
@@ -645,7 +666,7 @@ describe('a vault\'s EdDSA keygen is bound to the devices of its ECDSA key', () 
   it('the contrast: the same stranger stops an EdDSA keygen that is not bound', async () => {
     const names = ['free-a', 'free-b']
     const setup = engine.schnorr.keygenSetup(undefined, 2, names)
-    const forged = await strangersMessages(setup, names, 'free-a')
+    const forged = strangersMessages(setup, names, 'free-a')
     const sessions = await create('schnorr', setup, names)
     expect(engine.eddsaKeygenMode(setup, 'free-a')).toBe('free')
     for (const body of forged) expect(sessions.get('free-a')!.inputMessage(body)).toBe(false)
@@ -702,28 +723,80 @@ describe('a vault\'s EdDSA keygen is bound to the devices of its ECDSA key', () 
     for (const [, session] of sessions) expect(codeOf(() => session.finish())).toBe(OmeErrorCode.State)
   })
 
-  it('both keygens started together (the tssBatching order): the EdDSA keygen is not bound, and a retry stays so', async () => {
-    const names = ['batch-a', 'batch-b']
+  it('both keygens started together (the tssBatching order): the EdDSA keygen waits for the device keys and is bound all the same', async () => {
+    const names = ['batch-a', 'batch-b', 'batch-c']
     const setup = engine.dkls.keygenSetup(undefined, 2, names)
+    const forged = strangersMessages(setup, names, 'batch-a')
     const ecdsa = await create('dkls', setup, names)
-    const first = await create('schnorr', setup, names)
-    for (const name of names) expect(engine.eddsaKeygenMode(setup, name)).toBe('free')
-    // The ECDSA keygen finishes on "batch-a" only, then the EdDSA keygen is
-    // tried again. If "batch-a" now switched to a bound keygen, the two
-    // devices would never finish together.
+    const eddsa = await create('schnorr', setup, names)
+    for (const name of names) expect(engine.eddsaKeygenMode(setup, name)).toBe('bound')
+    // There is nothing to bind to yet: the EdDSA sessions send nothing.
+    for (const [, session] of eddsa) {
+      expect(session.outputMessage()).toBeUndefined()
+      expect(codeOf(() => session.finish())).toBe(OmeErrorCode.State)
+    }
+    // The stranger is first, as in the attack of the second review (finding 8).
+    for (const body of forged) expect(eddsa.get('batch-a')!.inputMessage(body)).toBe(false)
     pump(ecdsa)
+    // The ECDSA keygen is over, but no device has taken its key share yet.
+    for (const [, session] of eddsa) expect(session.outputMessage()).toBeUndefined()
+    // Each device's EdDSA session starts when its ECDSA keygen hands out the
+    // key share. "batch-a" is first; the others still wait and keep what it sends.
     await ecdsa.get('batch-a')!.finish()
-    for (const [, session] of first) session.free?.()
-    const second = await create('schnorr', setup, names)
-    for (const name of names) expect(engine.eddsaKeygenMode(setup, name)).toBe('free')
-    pump(second)
-    await samePublicKey(second)
-    // The ECDSA keygen is tried again as well: still the same kind.
-    await ecdsaKeygen(setup, names)
-    const third = await create('schnorr', setup, names)
-    for (const name of names) expect(engine.eddsaKeygenMode(setup, name)).toBe('free')
-    pump(third)
-    await samePublicKey(third)
+    const first = drain(eddsa.get('batch-a')!)
+    expect(first).toHaveLength(1)
+    for (const name of ['batch-b', 'batch-c']) expect(eddsa.get(name)!.inputMessage(first[0]!.body)).toBe(false)
+    await ecdsa.get('batch-b')!.finish()
+    await ecdsa.get('batch-c')!.finish()
+    pump(eddsa)
+    const shares = await samePublicKey(eddsa)
+    const message = randomBytes(64)
+    const signature = await sign(engine, new Map(names.map((name, i) => [name, shares[i]!])), names.slice(0, 2), 'm', message, undefined, 'schnorr')
+    expect(ed25519.verify(signature, message, shares[0]!.publicKey(), { zip215: false })).toBe(true)
+    // The vault has both keys: no further EdDSA keygen on this setup.
+    expect(codeOf(() => engine.schnorr.createKeygenSession(setup, 'batch-a'))).toBe(OmeErrorCode.State)
+  })
+
+  it('the tssBatching order with retries: a waiting EdDSA session is replaced by a newer one and outlives a new ECDSA attempt', async () => {
+    const names = ['wait-a', 'wait-b']
+    const setup = engine.dkls.keygenSetup(undefined, 2, names)
+    // First ECDSA attempt: given up on both devices.
+    for (const [, session] of await create('dkls', setup, names)) session.free?.()
+    const older = await create('schnorr', setup, names)
+    // The SDK's EdDSA loop ran into its timeout and asks for a new session.
+    const newer = await create('schnorr', setup, names)
+    for (const [, session] of older) {
+      // Like a failed keygen session: "complete", and `finish()` says why.
+      expect(session.inputMessage(new Uint8Array([1, 2, 3]))).toBe(true)
+      expect(() => session.finish()).toThrow('a newer EdDSA key generation session')
+    }
+    // Second ECDSA attempt. The waiting sessions go on waiting, for its keys.
+    const ecdsa = await create('dkls', setup, names)
+    for (const name of names) expect(engine.eddsaKeygenMode(setup, name)).toBe('bound')
+    pump(ecdsa)
+    for (const [, session] of ecdsa) await session.finish()
+    // Only the newer sessions started.
+    for (const [, session] of older) expect(session.outputMessage()).toBeUndefined()
+    pump(newer)
+    await samePublicKey(newer)
+  })
+
+  it('a waiting EdDSA session whose ECDSA keygen fails never starts, and a wrong setup or name is refused at once', async () => {
+    const names = ['stuck-a', 'stuck-b']
+    const setup = engine.dkls.keygenSetup(undefined, 2, names)
+    const waiting = (await engine.schnorr.createKeygenSession(setup, 'stuck-a')) as MpcSession<MpcKeyshare>
+    // Genuine-looking and foreign input alike: kept or dropped, never an error.
+    expect(waiting.inputMessage(randomBytes(40))).toBe(false)
+    expect(waiting.outputMessage()).toBeUndefined()
+    expect(() => waiting.finish()).toThrow('waits for the ECDSA key generation')
+    waiting.free?.()
+    // After `free()` it is gone for the engine too: the next ECDSA keygen starts the vault creation afresh.
+    const ecdsa = await create('dkls', setup, names)
+    expect(engine.eddsaKeygenMode(setup, 'stuck-a')).toBeUndefined()
+    for (const [, session] of ecdsa) session.free?.()
+    // Mistakes do not hide behind the waiting.
+    expect(codeOf(() => engine.schnorr.createKeygenSession(setup, 'not-in-the-setup'))).toBe(OmeErrorCode.BadSetup)
+    expect(codeOf(() => engine.schnorr.createKeygenSession(setup.slice(0, 20), 'stuck-a'))).toBe(OmeErrorCode.BadSetup)
   })
 
   it('the device keys are not kept for ever; an EdDSA keygen that comes too late is refused', async () => {
@@ -751,5 +824,74 @@ describe('a vault\'s EdDSA keygen is bound to the devices of its ECDSA key', () 
     expect(engine.eddsaKeygenMode(setup, 'somebody-else')).toBeUndefined()
     pump(sessions)
     await samePublicKey(sessions)
+  })
+})
+
+describe('the fingerprint of a vault: what the devices show so that people can compare', () => {
+  beforeAll(async () => {
+    await engine.initialize()
+  })
+
+  type Vault = { ecdsa: Map<string, MpcKeyshare>; eddsa: Map<string, MpcKeyshare> }
+
+  /** A vault as the SDK creates it: both keys on the ECDSA keygen setup. */
+  const createVault = async (names: string[], threshold: number): Promise<Vault> => {
+    const setup = engine.dkls.keygenSetup(undefined, threshold, names)
+    const vault: Vault = { ecdsa: new Map(), eddsa: new Map() }
+    for (const half of ['dkls', 'schnorr'] as const) {
+      const sessions = new Map<string, MpcSession<MpcKeyshare>>()
+      for (const name of names) sessions.set(name, (await engine[half].createKeygenSession(setup, name)) as MpcSession<MpcKeyshare>)
+      pump(sessions)
+      for (const [name, session] of sessions) (half === 'dkls' ? vault.ecdsa : vault.eddsa).set(name, await session.finish())
+    }
+    return vault
+  }
+
+  it('is the same on every device of a vault, survives storage, and differs from vault to vault', async () => {
+    const names = ['fp-a', 'fp-b', 'fp-c']
+    const vault = await createVault(names, 2)
+    const first = engine.vaultFingerprint(vault.ecdsa.get('fp-a')!, vault.eddsa.get('fp-a')!)
+    expect(first.bytes).toHaveLength(32)
+    expect(first.code).toMatch(/^\d{5}( \d{5}){7}$/)
+    for (const name of names) {
+      const ecdsa = vault.ecdsa.get(name)!
+      const eddsa = vault.eddsa.get(name)!
+      expect(engine.vaultFingerprint(ecdsa, eddsa).code).toBe(first.code)
+      // ... also after the key shares were stored and loaded again.
+      const stored = engine.vaultFingerprint(
+        engine.dkls.keyshareFromBytes(ecdsa.toBytes()),
+        engine.schnorr.keyshareFromBytes(eddsa.toBytes())
+      )
+      expect(Buffer.from(stored.bytes)).toEqual(Buffer.from(first.bytes))
+    }
+    // Each key has a fingerprint of its own as well.
+    const ecdsaCodes = names.map(name => (vault.ecdsa.get(name) as OmeEcdsaKeyshare).fingerprintCode())
+    const eddsaCodes = names.map(name => (vault.eddsa.get(name) as OmeEddsaKeyshare).fingerprintCode())
+    expect(new Set(ecdsaCodes).size).toBe(1)
+    expect(new Set(eddsaCodes).size).toBe(1)
+    expect(new Set([first.code, ecdsaCodes[0], eddsaCodes[0]]).size).toBe(3)
+    // The code is the documented reading of the 32 bytes: 4 bytes per group, modulo 100000.
+    const bytes = (vault.ecdsa.get('fp-a') as OmeEcdsaKeyshare).fingerprint()
+    const groups = Array.from({ length: 8 }, (_, g) =>
+      String(Buffer.from(bytes).readUInt32BE(4 * g) % 100000).padStart(5, '0')
+    )
+    expect(ecdsaCodes[0]).toBe(groups.join(' '))
+
+    // Another vault of devices with the same names: another fingerprint.
+    const other = await createVault(names, 2)
+    expect(engine.vaultFingerprint(other.ecdsa.get('fp-a')!, other.eddsa.get('fp-a')!).code).not.toBe(first.code)
+    // The keys of two vaults mixed: neither vault's fingerprint.
+    const mixed = engine.vaultFingerprint(vault.ecdsa.get('fp-a')!, other.eddsa.get('fp-a')!).code
+    expect(mixed).not.toBe(first.code)
+  })
+
+  it('takes one ECDSA and one EdDSA key share of this engine, in this order', async () => {
+    const vault = await createVault(['fp-x', 'fp-y'], 2)
+    const ecdsa = vault.ecdsa.get('fp-x')!
+    const eddsa = vault.eddsa.get('fp-x')!
+    expect(codeOf(() => engine.vaultFingerprint(eddsa, ecdsa))).toBe(OmeErrorCode.BadKeyshare)
+    expect(codeOf(() => engine.vaultFingerprint(ecdsa, ecdsa))).toBe(OmeErrorCode.BadKeyshare)
+    const foreign = { publicKey: () => new Uint8Array(33), keyId: () => new Uint8Array(32), toBytes: () => new Uint8Array(1), rootChainCode: () => new Uint8Array(32) }
+    expect(codeOf(() => engine.vaultFingerprint(foreign as MpcKeyshare, eddsa))).toBe(OmeErrorCode.BadKeyshare)
   })
 })

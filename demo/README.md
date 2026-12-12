@@ -17,7 +17,7 @@ the relay binary (next section).
 node demo/run.mjs
 ```
 
-About one and a half minutes. It ends with `DEMO PASSED: 69 of 69 checks ok` and writes everything
+About one and a half minutes. It ends with `DEMO PASSED: 70 of 70 checks ok` and writes everything
 it saw to `demo/out/report.json`. Options: `--quick` (three signings instead of nine),
 `--batching` (create both keys in parallel, the SDK's `tssBatching` option).
 
@@ -43,7 +43,10 @@ disk), and stops both at the end. Other ports: `OME_RELAY_PORT`, `OME_REDIS_PORT
    (a QR code in the apps). The demo hands that text to devices 2 and 3, which call
    `joinSecureVault`. The three devices then create an ECDSA key and an EdDSA key together. No
    device ever holds a whole private key. Each stores its vault in its own folder
-   (`demo/out/device-N/`).
+   (`demo/out/device-N/`). Each device then shows the **fingerprint** of the vault, eight groups
+   of five digits, and the demo checks that all three are equal. In a real application people
+   do that comparison: it is what shows that no stranger sat in a device's seat during the key
+   generation ([engine README](../packages/engine/README.md)).
 3. **Signing.** For each of the three pairs of devices, and for ETH, BTC and SOL: one device calls
    the SDK's `vault.sign()`, the other reads the pairing code, rebuilds the transaction's hash
    itself, and co-signs. The third device is switched off. The device that starts alternates, so

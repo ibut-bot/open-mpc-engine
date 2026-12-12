@@ -13,3 +13,9 @@ k256 = ["dep:k256"]
 
 [dependencies]
 k256 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }
+
+# Tests the one assumption of the Lean proofs about this crate (`FieldSpec`:
+# the scalar type behaves like the field of integers modulo q) for `k256::Scalar`.
+[[test]]
+name = "field_spec_k256"
+required-features = ["k256"]

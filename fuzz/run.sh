@@ -5,7 +5,8 @@
 #   ./run.sh <target> <seconds> [asan|none]
 #
 # Environment: OME_FUZZ_LOGS (folder for the log, default: a temporary folder),
-# OME_FUZZ_STRICT (see README.md, "Documented limits").
+# OME_FUZZ_STRICT (see README.md, "Documented limits"), OME_FUZZ_REAL_BASE_OT
+# (ECDSA key generation targets without the test hook, about 100 times slower).
 set -eu
 target="$1"
 seconds="$2"
@@ -24,8 +25,13 @@ case "$target" in
     primitives)        opts="-max_len=64 -timeout=20" ;;
     raw_ecdsa_keygen)  opts="-max_len=200000 -timeout=60" ;;
     raw_ecdsa_sign)    opts="-max_len=170000 -timeout=30" ;;
+    # The bound targets: one of their variants is bound to a real ECDSA key, which
+    # the first input that asks for it has to generate (seconds; much longer
+    # under a sanitizer). Hence the long time limit.
+    raw_eddsa_keygen_bound) opts="-max_len=4096 -timeout=120 -malloc_limit_mb=512" ;;
     raw_eddsa_*)       opts="-max_len=4096 -timeout=10 -malloc_limit_mb=512" ;;
     net_ecdsa_keygen|seat_ecdsa_keygen) opts="-max_len=388 -timeout=120" ;;
+    net_eddsa_keygen_bound|seat_eddsa_keygen_bound) opts="-max_len=388 -timeout=120" ;;
     net_*|seat_*)      opts="-max_len=388 -timeout=30" ;;
     *) echo "unknown target $target" >&2; exit 2 ;;
 esac

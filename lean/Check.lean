@@ -103,7 +103,7 @@ def checkLine (kind : String) (ins outs : List String) : Option (String × Strin
     let commitments ← allSome ((rest.take n).map point?)
     let x ← scalar? (← rest[n]?)
     let share ← scalar? (← rest[n + 1]?)
-    pure (expected, showPoint (commitEval commitments x) ++ " " ++ (if shareIsValid commitments x share then "1" else "0"))
+    pure (expected, showPoint (Secp256k1.commitEval commitments x) ++ " " ++ (if shareIsValid commitments x share then "1" else "0"))
   | "interp", t :: rest => do
     let t ← t.toNat?
     let shares ← allSome ((chunks 2 (rest.take (2 * t))).map fun

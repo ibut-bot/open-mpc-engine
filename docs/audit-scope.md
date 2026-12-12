@@ -6,7 +6,7 @@ the project owner's decision. This document is written so that it can be sent as
 
 ## 1. What we want reviewed
 
-open-mpc-engine is an open-source (MIT/Apache-2.0) threshold-signing engine: several devices hold
+open-mpc-engine is an open-source (MIT) threshold-signing engine: several devices hold
 shares of one key and sign together, and no device ever holds the whole key. It is a proof of
 concept that plugs into the Vultisig SDK. **It has never been audited and must not hold real funds
 before an audit.**
@@ -23,25 +23,35 @@ before an audit.**
 
 | Component | Language | Lines (no tests, no comments) |
 |---|---|---|
-| `crates/ome-core/src` shared modules (channels, encodings, key share, BIP32, mailbox, setup) | Rust | 1,680 |
-| `crates/ome-core/src/ecdsa` | Rust | 2,300 |
-| `crates/ome-core/src/eddsa` | Rust | 1,090 |
+| `crates/ome-core/src` shared modules (channels, encodings, key share, BIP32, mailbox, setup) | Rust | 1,720 |
+| `crates/ome-core/src/ecdsa` | Rust | 2,320 (and about 180 lines of a test-only hook in `keygen.rs` behind the cargo feature `insecure-test-base-ot-memo`, which no product build compiles; see below) |
+| `crates/ome-core/src/eddsa` | Rust | 1,100 |
 | `crates/ome-arith` (pure arithmetic, first delivery checks, byte reader and envelope parser, called by the core; the part that has Lean proofs about the code itself) | Rust | 330 (300 of them in the proved file) |
-| `crates/ome-wasm` (WebAssembly binding) | Rust | 470 |
-| `packages/engine` (TypeScript wrapper for the SDK: sessions, ban list, signer-name mapping, binding of a vault's EdDSA keygen to its ECDSA key) | TypeScript | 550 |
-| **Total** | | **about 6,400** |
+| `crates/ome-wasm` (WebAssembly binding; since the completion round also an allocator that zeroes freed memory and the overwriting of used stack) | Rust | 560 |
+| `packages/engine` (TypeScript wrapper for the SDK: sessions, ban list, signer-name mapping, binding of a vault's EdDSA keygen to its ECDSA key) | TypeScript | 700 |
+| **Total** | | **about 6,700** |
 
-Also for review: the protocol specification, `spec/00` to `spec/04` (about 1,150 lines of prose).
+Two cargo features of `ome-core` exist for tests only and are off by default:
+`insecure-test-ot` (an ideal oblivious transfer in one process) and
+`insecure-test-base-ot-memo` (an ECDSA key generation session that remembers its base-OT
+results for the lifetime of the process, used by the fuzz targets). Neither is enabled by
+`ome-wasm` or by anything else in the workspace; an auditor may want to confirm that, and
+that the second one leaves the ordinary session's behaviour unchanged (both kinds decide
+blame through the same function, `base_ot_outcome`).
+
+Also for review: the protocol specification, `spec/00` to `spec/04` (about 1,230 lines of prose).
 The code is meant to follow the spec; differences from the DKLs23 paper are listed in the spec as
 numbered deviations.
 
-Tests that exist: 168 Rust unit tests and 4 integration tests (shuffled and duplicated
-messages, nonce freshness, and one cheating-party test for each of 107 of the 111 checks the
-specification requires; the table is [check-coverage.md](check-coverage.md)), 158 TypeScript
-tests, among them the SDK's own keygen and signing loops and its corpus of 99 transactions on 37
-chains signed by this engine, and 17 fuzz targets (`fuzz/`). Formal proofs (Lean 4) exist for the
-protocol math and for the Rust code of `crates/ome-arith` only; what they assume and what they
-leave out is in [phase6-report.md](phase6-report.md). A second internal review against the
+Tests that exist: 172 Rust unit tests, 8 tests of the field arithmetic the proofs assume and 4
+integration tests (shuffled and duplicated messages, nonce freshness, and one cheating-party
+test for each of 107 of the 111 checks the specification requires; the table is
+[check-coverage.md](check-coverage.md)), 164 TypeScript tests, among them the SDK's own keygen
+and signing loops, its corpus of 99 transactions on 37 chains signed by this engine (each valid
+one confirmed by a second implementation of the chain's rules) and a search of the WebAssembly
+memory for leftover secrets, and 20 fuzz targets (`fuzz/`). Formal proofs (Lean 4) exist for the
+protocol math, stated for the concrete curve, and for the Rust code of `crates/ome-arith` only;
+what they assume and what they leave out is in [lean/README.md](../lean/README.md). A second internal review against the
 papers found 12 points, none critical; what was fixed (9 in code, 3 in the documents) and what is still open is in
 [assurance-report.md](assurance-report.md). None of this is a substitute for the review asked
 for here: all of it was done by the same AI system that wrote the code.
@@ -72,19 +82,27 @@ Dependencies doing cryptography: `k256` 0.13, `frost-ed25519` 3.0.0 / `frost-cor
    vault has one such first message, not two. That binding is new code which only its author has
    read. Is it sound: the reuse of the ECDSA channel keys for a second protocol, the session id
    that names the ECDSA key, the rule by which the TypeScript engine decides whether to bind?
-   With the SDK's `tssBatching` option the EdDSA key generation is still not bound.
+   Since the completion round the binding holds in whichever order the SDK starts the two key
+   generations: with its `tssBatching` option the EdDSA session waits for the device keys
+   (`spec/04` §4.1). That waiting rule lives in the TypeScript engine and is new code as well.
+   Also new: a fingerprint of the vault that every device can show for people to compare
+   (`spec/03`, "Fingerprint"). Does it cover everything the devices must agree on?
 4. **Message handling.** Can a malicious party or relay make an honest party accept a message out
    of order, twice, from the wrong sender or from another session, or make it blame the wrong party?
 5. **FROST integration.** Is the library used correctly (nonce handling, identifiers, rejection of
    bad shares, the commitment round added in front of key generation)?
 6. **Side channels and memory.** Timing dependence on secrets and wiping of secrets, in Rust and
    across the WebAssembly boundary. Our own review is `docs/phase5-secret-handling-review.md`.
+   A look at the compiled module (`docs/wasm-inspection.md`) found that the compiler had turned
+   three masks into branches on secret bits; they are fixed, the module's allocator now zeroes
+   what it frees and every entry point overwrites the stack it used. Timing was never measured,
+   and the code a JavaScript engine generates was not looked at.
 7. **Key share format and parsing of untrusted input.** Malformed messages and key shares must
    fail cleanly: no panic, no partial state.
 8. **The open points of our own second review** (assurance-report §6): the gadget parameter
-   `ρ = 2`, which we kept as the paper prints it although we believe it is a misprint for 1; the
-   limits of the ban named in question 2; the unbound EdDSA key generation with `tssBatching`
-   named in question 3.
+   `ρ = 2`, which we kept as the paper prints it although we believe it is a misprint for 1, and
+   the limits of the ban named in question 2. How we decided these and the other open design
+   points, and why, is in `docs/decisions.md`.
 
 ## 4. Out of scope
 
@@ -107,8 +125,8 @@ Dependencies doing cryptography: `k256` 0.13, `frost-ed25519` 3.0.0 / `frost-cor
 ## 6. What an auditor gets
 
 - Source code, specification, phase reports with every known open point
-  (`docs/phase1-report.md` §5 and `docs/assurance-report.md` §6 are the lists), the clean-room
-  source log, third-party list.
+  (`docs/phase1-report.md` §5, `docs/assurance-report.md` §6 and `docs/completion-report.md` §6
+  are the lists), the clean-room source log, third-party list.
 - The table of every check with the test that violates it (`docs/check-coverage.md`), and the
   fuzz targets with their corpus (`fuzz/`), to extend rather than rebuild.
 - A demo that runs three devices against a local relay in one command.
@@ -116,7 +134,7 @@ Dependencies doing cryptography: `k256` 0.13, `frost-ed25519` 3.0.0 / `frost-cor
 
 ## 7. Size of the job (our own rough estimate, not a quote)
 
-About 6,400 lines of protocol code plus a 1,150-line specification, two protocols, one of them with
+About 6,700 lines of protocol code plus a 1,230-line specification, two protocols, one of them with
 a known hard part (oblivious transfer and multiplication). Reviews of comparable threshold-ECDSA
 libraries are typically staffed with two cryptography reviewers for three to four weeks, so
 **6 to 8 person-weeks**, plus a shorter re-check after fixes. Specialist firms tend to charge in

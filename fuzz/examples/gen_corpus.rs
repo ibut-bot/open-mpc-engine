@@ -74,21 +74,23 @@ fn scripts<P: Proto>(out: &mut Out, target: &str, modes: &[u8], per_shape: usize
                     let op = ops[k % ops.len()];
                     let mut actions: Vec<[u8; RECORD]> = (0..before).map(|_| deliver(0)).collect();
                     actions.push(dice.record(op));
-                    put(format!("one-{k}"), (k & 1) as u8, actions);
+                    // Flags: bit 0 lets a stranger's session cheat, bit 1 picks
+                    // the kind of stranger in a bound key generation.
+                    put(format!("one-{k}"), (k & 3) as u8, actions);
                     // Several actions mixed with deliveries in another order.
                     let mut actions = Vec::new();
                     for _ in 0..12 {
                         let roll = dice.byte();
                         actions.push(if roll % 3 == 0 { dice.record(ops[roll as usize % ops.len()]) } else { deliver(dice.byte()) });
                     }
-                    put(format!("mix-{k}"), (k & 1) as u8, actions);
+                    put(format!("mix-{k}"), (k & 3) as u8, actions);
                     // Everything in order for a while, then an altered copy of
                     // an early message (action byte 130: replay, altered), then
                     // the rest. A late forgery of a first-round message.
                     let mut actions: Vec<[u8; RECORD]> = (0..4 + 2 * k).map(|_| deliver(0)).collect();
                     actions.push([130, 0, 0xff, k as u8, 1, 5, 0, 33 + dice.byte() % 32]);
                     actions.extend((0..4).map(|_| deliver(0)));
-                    put(format!("late-{k}"), (k & 1) as u8, actions);
+                    put(format!("late-{k}"), (k & 3) as u8, actions);
                 }
                 // One party is ahead: its next message exists while the receiver
                 // still lacks a first-round message. Nine forged copies of that
@@ -101,7 +103,28 @@ fn scripts<P: Proto>(out: &mut Out, target: &str, modes: &[u8], per_shape: usize
                 actions.push(deliver(1));
                 actions.push(deliver(0));
                 put("flood".into(), 0, actions);
+                put("plain-other-stranger".into(), 2, Vec::new());
                 if mode == MODE_CHEATER {
+                    // The cheater's first message, altered before anything is
+                    // delivered: one byte short, one byte long, empty, a channel
+                    // key that is not a point, another valid channel key, another
+                    // commitment. For one receiver, and for the first two; with
+                    // and without the original as well (top bit of the last byte).
+                    let edits: [(&str, [u8; 5]); 6] = [
+                        ("short", [2, 0, 0, 0, 0]),
+                        ("long", [3, 0, 0, 0, 7]),
+                        ("empty", [2, 0, 0, 0, 0xff]),
+                        ("no-point", [1, 0, 0, 4, 0]),
+                        ("other-key", [1, 0, 0, 1, 9]),
+                        ("other-commitment", [1, 0, 1, 1, 9]),
+                    ];
+                    for (what, e) in edits {
+                        for keep in [0u8, 0x80] {
+                            let one = [OP_CHEAT, 0, e[0], e[1], e[2], e[3], e[4], keep];
+                            put(format!("first-{what}-{keep}-one"), 0, vec![one]);
+                            put(format!("first-{what}-{keep}-two"), 0, vec![one, one]);
+                        }
+                    }
                     // The cheater lets everything through until the last round's
                     // broadcasts exist, then flips the sign of the sum of one
                     // scalar (cheat kind 5 on a broadcast), for one receiver or
@@ -144,14 +167,17 @@ fn main() {
     scripts::<EddsaSign>(&mut out, "net_eddsa_sign", &[MODE_RELAY, MODE_CHEATER, MODE_EXTRA], 6);
     scripts::<EddsaKeygen>(&mut out, "net_eddsa_keygen", &[MODE_RELAY, MODE_CHEATER], 6);
     scripts::<EcdsaSign>(&mut out, "net_ecdsa_sign", &[MODE_RELAY, MODE_CHEATER, MODE_EXTRA], 4);
-    scripts::<EcdsaKeygen>(&mut out, "net_ecdsa_keygen", &[MODE_RELAY, MODE_CHEATER], 2);
+    scripts::<EcdsaKeygen>(&mut out, "net_ecdsa_keygen", &[MODE_RELAY, MODE_CHEATER], 6);
     scripts::<EddsaKeygen>(&mut out, "seat_eddsa_keygen", &[MODE_EXTRA], 4);
-    scripts::<EcdsaKeygen>(&mut out, "seat_ecdsa_keygen", &[MODE_EXTRA], 1);
+    scripts::<EcdsaKeygen>(&mut out, "seat_ecdsa_keygen", &[MODE_EXTRA], 4);
+    scripts::<EddsaKeygenBound>(&mut out, "net_eddsa_keygen_bound", &[MODE_RELAY, MODE_CHEATER, MODE_EXTRA], 6);
+    scripts::<EddsaKeygenBound>(&mut out, "seat_eddsa_keygen_bound", &[MODE_EXTRA], 4);
 
     // Round-1 targets, and every real envelope for the envelope parsers.
     let mut envelopes = Vec::new();
     frames_of::<EddsaKeygen>(&mut out, "raw_eddsa_keygen", &mut envelopes);
     frames_of::<EddsaSign>(&mut out, "raw_eddsa_sign", &mut envelopes);
+    frames_of::<EddsaKeygenBound>(&mut out, "raw_eddsa_keygen_bound", &mut envelopes);
     let small = envelopes.len();
     frames_of::<EcdsaSign>(&mut out, "raw_ecdsa_sign", &mut envelopes);
     frames_of::<EcdsaKeygen>(&mut out, "raw_ecdsa_keygen", &mut envelopes);

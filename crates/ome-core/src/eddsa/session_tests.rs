@@ -204,6 +204,37 @@ fn keygen_then_sign_with_every_signer_set() {
 }
 
 #[test]
+fn every_device_shows_the_same_key_fingerprint() {
+    let shares = keygen(2, 3, 23);
+    let fp = shares[0].fingerprint();
+    for ks in &shares {
+        assert_eq!(ks.fingerprint(), fp);
+        assert_eq!(EddsaKeyshare::from_bytes(&ks.to_bytes().unwrap()).unwrap().fingerprint(), fp);
+    }
+    // Another key generation among devices of the same names: another fingerprint.
+    assert_ne!(keygen(2, 3, 24)[0].fingerprint(), fp);
+    // Every public value is covered; the owner's seat and the secrets are not.
+    type Change = Box<dyn Fn(&mut EddsaKeyshare)>;
+    let changed: Vec<(&str, Change)> = vec![
+        ("key id", Box::new(|k| k.key_id[0] ^= 1)),
+        ("public key", Box::new(|k| k.public_key[0] ^= 1)),
+        ("threshold", Box::new(|k| k.threshold = 3)),
+        ("a party id", Box::new(|k| k.party_ids[2] = "device-x".to_string())),
+        ("a verifying share", Box::new(|k| k.verifying_shares[1][0] ^= 1)),
+        ("the channel key of one device", Box::new(|k| k.channel_pks[1] = k.channel_pks[0])),
+    ];
+    for (what, change) in &changed {
+        let mut ks = EddsaKeyshare::from_bytes(&shares[0].to_bytes().unwrap()).unwrap();
+        change(&mut ks);
+        assert_ne!(ks.fingerprint(), fp, "{what} is part of the fingerprint");
+    }
+    let mut ks = EddsaKeyshare::from_bytes(&shares[0].to_bytes().unwrap()).unwrap();
+    ks.my_index = 1;
+    ks.signing_share = [7u8; 32];
+    assert_eq!(ks.fingerprint(), fp);
+}
+
+#[test]
 fn message_sizes() {
     let shares = keygen(2, 3, 21);
     let pk = shares[0].public_key;

@@ -321,6 +321,10 @@ pub(super) fn dealer(seed: u8, t: usize, n: usize) -> Vec<EcdsaKeyshare> {
 fn keygen_2_of_3_then_every_pair_signs_after_a_reload() {
     let shares = run_keygen(2, 3, 1, Delivery::InOrder);
     check_shares(&shares, 2);
+    // Every device shows the same fingerprint; another key generation among
+    // devices of the same names shows another one.
+    assert!(shares.iter().all(|k| k.fingerprint() == shares[0].fingerprint()));
+    assert_ne!(run_keygen(2, 3, 2, Delivery::InOrder)[0].fingerprint(), shares[0].fingerprint());
     // Store and load, as the SDK does between keygen and signing.
     let reloaded: Vec<EcdsaKeyshare> =
         shares.iter().map(|k| EcdsaKeyshare::from_bytes(&k.to_bytes().unwrap()).unwrap()).collect();

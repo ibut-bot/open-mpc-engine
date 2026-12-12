@@ -147,10 +147,20 @@ verified out of band (for example in the pairing QR code), and the application s
 vault as created before every device has confirmed locally. Both are application/SDK changes and
 out of scope for the PoC.
 
-A vault has **one** such window, not two: the ECDSA keygen's round 1. The EdDSA keygen that the
-SDK runs right after it is bound to the channel keys the ECDSA keygen confirmed
-(`04-eddsa-frost.md` §2.5 and §4.1). Exception: with the SDK's `tssBatching` option both keygens
-start together, the EdDSA keygen has nothing to bind to, and it has a window of its own.
+A vault has **one** such window, not two: the ECDSA keygen's round 1. The EdDSA keygen of the
+same vault creation is bound to the channel keys the ECDSA keygen confirmed, whether the SDK runs
+it after the ECDSA keygen or, with `tssBatching`, next to it (`04-eddsa-frost.md` §2.5 and §4.1).
+
+**What the engine offers against the one window: a fingerprint to compare.** Every key share has
+a fingerprint (`03-keyshare-format.md`, "Fingerprint"): a hash of everything the holders of the
+key must agree on, the channel public key of every device included, shown as eight groups of five
+digits. Each device finds its own channel key in its own seat (a key share does not load
+otherwise). So if all the devices that were meant to take part show the same fingerprint, every
+seat is taken by one of them and none by a stranger; a device that was kept apart or pushed out
+shows another fingerprint or none. The comparison is made by people looking at their devices
+(or by the devices scanning each other's codes), not over the relay, which is why it holds
+against whoever controls the relay. It is the application that has to show the code and ask;
+until that is done, the window is open as described above.
 
 ## 6. Randomness and freshness (MUST)
 

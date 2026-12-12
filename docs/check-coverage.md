@@ -85,8 +85,8 @@ thrown before any message is produced.
 
 | # | What is checked | Code | Reaction | Test that violates it | Status | In plain words |
 |---|---|---|---|---|---|---|
-| B1 | ECDSA keygen: the setup is an ECDSA keygen setup | `ecdsa/keygen.rs:135` | `BadSetup` | `es::keygen_setup_errors` | new | The ECDSA keygen does not run on the EdDSA keygen's setup. (The EdDSA keygen accepts both, by design.) |
-| B2 | keygen: the local party is in the setup | `ecdsa/keygen.rs:139`, `eddsa/keygen.rs:208` | `BadSetup` | `es::keygen_setup_errors`; `ed::sign_setup_checks` | had | A device that is not invited cannot join. |
+| B1 | ECDSA keygen: the setup is an ECDSA keygen setup | `ecdsa/keygen.rs:301` | `BadSetup` | `es::keygen_setup_errors` | new | The ECDSA keygen does not run on the EdDSA keygen's setup. (The EdDSA keygen accepts both, by design.) |
+| B2 | keygen: the local party is in the setup | `ecdsa/keygen.rs:305`, `eddsa/keygen.rs:208` | `BadSetup` | `es::keygen_setup_errors`; `ed::sign_setup_checks` | had | A device that is not invited cannot join. |
 | B3 | signing: the setup is a sign setup of this curve | `ecdsa/sign.rs:40`, `ecdsa/sign_session.rs:114`, `eddsa/sign.rs:101` | `BadSetup` | `es::signing_setup_errors`; `ed::sign_setup_checks` | had | An ECDSA signing does not run on an EdDSA setup, and the reverse. |
 | B4 | the setup's key id is the key share's | `ecdsa/sign.rs:44`, `eddsa/sign.rs:105` | `KeyMismatch` | `es::signing_setup_errors`; `ed::sign_setup_checks` | had | The setup must be for the key this device holds. |
 | B5 | every signer's holder is a party of the key | `setup.rs:232` | `KeyMismatch` | `es::signing_setup_errors`; `ed::sign_setup_checks` | had | Nobody outside the vault can be a signer. |
@@ -120,7 +120,7 @@ Code: `src/mailbox.rs` (routing and size rules in `ome_arith`, envelope parsing 
 | D16 | 5 | before the keys exist: only candidates of exactly the right size are kept, at most 8 per slot | `mailbox.rs:394`, `:403` | drop | `mb::early_candidates_of_the_wrong_size_are_not_kept`; `mb::early_messages_are_buffered_then_checked` | had | Early messages are kept in bounded memory. |
 | D17 | 5 | candidates are checked when the keys become available; two genuine different ones | `mailbox.rs:262` | blame j (signing) | `mb::two_genuine_early_candidates_for_one_slot_are_blamed_once_the_keys_exist` | new | Equivocation is also caught when both messages came early. |
 | D18 | 5 | a message for a round that has been processed and that is not a duplicate | `mailbox.rs:420` to `:428` | as rule 4 | `mb::equivocation_after_round1_is_blamed_and_stale_attempts_dropped` (past round); the session tests of D14 with "cheater last" | new | The identity of a message is remembered after it has been used. |
-| D19 | 7 | after the session is done, input is ignored | `ecdsa/keygen.rs:307`, `ecdsa/sign_session.rs:286`, `eddsa/keygen.rs:385`, `eddsa/sign.rs:203` | ignore, return `true` | `es::signing_conflict_stale_and_foreign_messages`; `es::replayed_round1_of_an_earlier_attempt`; the session tests of D14 (last round, cheater last: the result is the control's) | had | A finished session cannot be undone. |
+| D19 | 7 | after the session is done, input is ignored | `ecdsa/keygen.rs:520`, `ecdsa/sign_session.rs:286`, `eddsa/keygen.rs:385`, `eddsa/sign.rs:203` | ignore, return `true` | `es::signing_conflict_stale_and_foreign_messages`; `es::replayed_round1_of_an_earlier_attempt`; the session tests of D14 (last round, cheater last: the result is the control's) | had | A finished session cannot be undone. |
 
 ## 4. ECDSA key generation (spec 01)
 
@@ -129,23 +129,23 @@ otherwise. `ct::table` is `ct::keygen_every_check_on_a_received_message_fires`.
 
 | # | Spec clause | What is checked | Code | Reaction | Test that violates it | Status | In plain words |
 |---|---|---|---|---|---|---|---|
-| K1 | After K2, check 4 | every party's echo of round 1 equals the own one | `:463` | `Inconsistent` | `es::keygen_round1_altered_in_transit_aborts_without_blame`; `ct::table` "check 4: the echo of round 1 is another one" | had | Everybody must have seen the same first messages. Nobody is named: round 1 was not authenticated. |
-| K2 | After K2, "check 4 runs first, for every j" | the echoes of all parties are compared before anything is blamed | `:453` to `:476` | `Inconsistent` before any blame | `ct::table` "check 4 comes first: another echo and a wrong opening"; `ct::keygen_a_forged_channel_key_at_one_party_gets_nobody_blamed` | new | An intruder whose key sits in a party's seat at one device only cannot get that party blamed. |
-| K3 | After K2 | the K2 broadcast has the right length (tested after K1/K2) | `:474` | blame j | `ct::table` "K2 broadcast one byte short / long"; the forged-key test (key at every party) | new | A malformed message is its sender's fault once the key is known to be the agreed one. |
-| K4 | check 1 | the opening matches the round-1 commitment | `:498` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 1: …" (3 cases) | had | Nobody may change its polynomial after seeing the others'. |
-| K5 | check 2 | every coefficient commitment is a valid point, `A_0 ≠ O` | `:507` | blame j | `ct::table` "check 2: A_0 / A_1 is not a point" (the encoding has no identity) | new | A commitment must be a real curve point. |
-| K6 | check 3 | the proof of knowledge of `a_0` verifies, for this party and this session | `:520` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 3: …" (6 cases) | had | A party must know the secret behind its contribution. |
-| K7 | After K2 | the private K2 message has the right length | `:525` | blame j | `ct::table` "K2 private message one byte short / long" | new | |
-| K8 | check 5 | the share lies on the sender's committed polynomial (and is a canonical scalar) | `:547` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 5: …" (2 cases); `ct::keygen_a_bad_share_for_one_party_stops_that_party_and_stalls_the_rest` | had | A wrong share is detected by the one who gets it. |
-| K9 | check 7 | base OT: the message parses, the proof of knowledge and the encryption proofs verify | `:554`, `:560`, `:565` | blame j | `ct::table` "check 7: …" (9 cases); function level: `ecdsa::base_ot::tests::bad_messages_and_wrong_session_are_rejected` | new | The setup for later signing must be honest too. (Before: function-level tests only.) |
-| K10 | "abort if PK = O" | the joint public key is not the identity | `:581` | `Inconsistent` | `ct::keygen_a_joint_public_key_that_is_the_identity_is_refused` (2-of-2; the test gives the cheater the honest party's secret, which a real attacker does not have) | new | A key that cancels out is never stored. |
-| K11 | After K2 | the own share matches the own public share | `:593` | `State` | none (section 9) | none | |
-| K12 | After K3 | K3 has the right length | `:637` | blame j | `ct::table` "K3 one byte short / long" | new | |
-| K13 | check 6 | the zero-seed opening matches its commitment | `:647` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 6: …" (3 cases) | had | |
-| K14 | After K4 | K4 has the right length | `:683` | blame j | `ct::table` "K4 one byte short / long" | new | |
-| K15 | check 8 | every confirmation hash equals the own one | `:691` | `Inconsistent` | `es::keygen_cheaters_are_caught`; `ct::table` "check 8: another confirmation hash" | had | All parties must have derived the same key. |
-| K16 | check 9 | every echo of the K2 broadcasts equals the own one | `:694` | `Inconsistent` | `ct::table` "check 9: …"; `ct::keygen_two_valid_broadcasts_to_two_parties_are_caught_by_the_echo` | new | Showing two parties different (valid) broadcasts is caught. |
-| K17 | After K4 | the key share that was built passes the checks of spec 03 | `:726` | `State` | none (section 9) | none | |
+| K1 | After K2, check 4 | every party's echo of round 1 equals the own one | `:772` | `Inconsistent` | `es::keygen_round1_altered_in_transit_aborts_without_blame`; `ct::table` "check 4: the echo of round 1 is another one" | had | Everybody must have seen the same first messages. Nobody is named: round 1 was not authenticated. |
+| K2 | After K2, "check 4 runs first, for every j" | the echoes of all parties are compared before anything is blamed | `:762` to `:785` | `Inconsistent` before any blame | `ct::table` "check 4 comes first: another echo and a wrong opening"; `ct::keygen_a_forged_channel_key_at_one_party_gets_nobody_blamed` | new | An intruder whose key sits in a party's seat at one device only cannot get that party blamed. |
+| K3 | After K2 | the K2 broadcast has the right length (tested after K1/K2) | `:783` | blame j | `ct::table` "K2 broadcast one byte short / long"; the forged-key test (key at every party) | new | A malformed message is its sender's fault once the key is known to be the agreed one. |
+| K4 | check 1 | the opening matches the round-1 commitment | `:807` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 1: …" (3 cases) | had | Nobody may change its polynomial after seeing the others'. |
+| K5 | check 2 | every coefficient commitment is a valid point, `A_0 ≠ O` | `:816` | blame j | `ct::table` "check 2: A_0 / A_1 is not a point" (the encoding has no identity) | new | A commitment must be a real curve point. |
+| K6 | check 3 | the proof of knowledge of `a_0` verifies, for this party and this session | `:829` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 3: …" (6 cases) | had | A party must know the secret behind its contribution. |
+| K7 | After K2 | the private K2 message has the right length | `:834` | blame j | `ct::table` "K2 private message one byte short / long" | new | |
+| K8 | check 5 | the share lies on the sender's committed polynomial (and is a canonical scalar) | `:844` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 5: …" (2 cases); `ct::keygen_a_bad_share_for_one_party_stops_that_party_and_stalls_the_rest` | had | A wrong share is detected by the one who gets it. |
+| K9 | check 7 | base OT: the message parses, the proof of knowledge and the encryption proofs verify | `:739` (does not parse), `:183` and `:187` (in `base_ot_outcome`, which the session calls at `:743`) | blame j | `ct::table` "check 7: …" (9 cases); function level: `ecdsa::base_ot::tests::bad_messages_and_wrong_session_are_rejected` | new | The setup for later signing must be honest too. (Before: function-level tests only.) |
+| K10 | "abort if PK = O" | the joint public key is not the identity | `:864` | `Inconsistent` | `ct::keygen_a_joint_public_key_that_is_the_identity_is_refused` (2-of-2; the test gives the cheater the honest party's secret, which a real attacker does not have) | new | A key that cancels out is never stored. |
+| K11 | After K2 | the own share matches the own public share | `:876` | `State` | none (section 9) | none | |
+| K12 | After K3 | K3 has the right length | `:920` | blame j | `ct::table` "K3 one byte short / long" | new | |
+| K13 | check 6 | the zero-seed opening matches its commitment | `:930` | blame j | `es::keygen_cheaters_are_caught`; `ct::table` "check 6: …" (3 cases) | had | |
+| K14 | After K4 | K4 has the right length | `:966` | blame j | `ct::table` "K4 one byte short / long" | new | |
+| K15 | check 8 | every confirmation hash equals the own one | `:974` | `Inconsistent` | `es::keygen_cheaters_are_caught`; `ct::table` "check 8: another confirmation hash" | had | All parties must have derived the same key. |
+| K16 | check 9 | every echo of the K2 broadcasts equals the own one | `:977` | `Inconsistent` | `ct::table` "check 9: …"; `ct::keygen_two_valid_broadcasts_to_two_parties_are_caught_by_the_echo` | new | Showing two parties different (valid) broadcasts is caught. |
+| K17 | After K4 | the key share that was built passes the checks of spec 03 | `:1009` | `State` | none (section 9) | none | |
 
 ## 5. ECDSA signing (spec 02)
 
@@ -219,7 +219,11 @@ Also in that file: `eb::a_bound_keygen_completes_among_the_holders_of_the_ecdsa_
 nobody named (G1 applies), and `eb::the_same_stranger_stops_a_free_standing_keygen` (the
 contrast). When the TypeScript engine uses a bound key generation is tested in
 `packages/engine/test/engine.test.ts` ("a vault's EdDSA keygen is bound to the devices of its
-ECDSA key") and, through the SDK's own keygen loops, in `sdk-loops.test.ts`.
+ECDSA key") and, through the SDK's own keygen loops, in `sdk-loops.test.ts`. Since the
+completion round the rule is "always, on a vault's setup" (spec 04 §4.1): the tests "both
+keygens started together (the tssBatching order)", "the tssBatching order with retries" and "a
+waiting EdDSA session whose ECDSA keygen fails never starts" cover the session that waits for
+the device keys, and switching the rule back to an unbound fallback makes six tests fail.
 
 ## 7. EdDSA signing (spec 04 §3.3)
 
@@ -261,8 +265,8 @@ No check of the spec was found missing or wrong in the code.
 
 | # | Check | Why there is no test | What a test would need |
 |---|---|---|---|
-| K11 | keygen: own share matches own public share (`ecdsa/keygen.rs:593`, `State`) | Once check 5 has passed for every sender this is an algebraic identity. No message of another party can make it fail; it guards against a fault of the device itself. | A hook that corrupts the session's own share after round 2. |
-| K17, G12 | the key share a keygen has built passes the checks of spec 03 (`ecdsa/keygen.rs:726`, `eddsa/keygen.rs:698`, `State`) | The same: after all checks on received messages have passed, the share is consistent by construction. | A hook that alters the derived state before `finish`. |
+| K11 | keygen: own share matches own public share (`ecdsa/keygen.rs:876`, `State`) | Once check 5 has passed for every sender this is an algebraic identity. No message of another party can make it fail; it guards against a fault of the device itself. | A hook that corrupts the session's own share after round 2. |
+| K17, G12 | the key share a keygen has built passes the checks of spec 03 (`ecdsa/keygen.rs:1009`, `eddsa/keygen.rs:698`, `State`) | The same: after all checks on received messages have passed, the share is consistent by construction. | A hook that alters the derived state before `finish`. |
 | H6 | EdDSA: the final signature verifies (`eddsa/sign.rs:336` to `:345`) | The aggregation of `frost-ed25519` succeeds only if the signature verifies; a wrong share is blamed in H5 before. The line is a second safety net. | A hook that alters the message or the public key between aggregation and the last verification. |
 
 Checks that are covered, but not in the way one would first expect:

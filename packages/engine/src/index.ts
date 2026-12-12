@@ -52,6 +52,7 @@ type WasmKeyshare = {
   keyId(): Uint8Array
   toBytes(): Uint8Array
   rootChainCode(): Uint8Array
+  fingerprint(): Uint8Array
   partyIds(): string[]
   localPartyId(): string
   readonly threshold: number
@@ -85,9 +86,33 @@ class OmeKeyshare<W extends WasmKeyshare> implements MpcKeyshare {
   threshold(): number {
     return this.inner.threshold
   }
+  /**
+   * The fingerprint of this key, 32 bytes: a hash of everything the holders
+   * of the key must agree on, the channel public key of every device
+   * included. Every device that holds a share of the same key among the same
+   * devices gets the same value. Not secret. See `fingerprintCode`.
+   */
+  fingerprint(): Uint8Array {
+    return this.inner.fingerprint()
+  }
+  /**
+   * The fingerprint as a code for people to compare: eight groups of five
+   * digits. If every device that took part in the key generation shows the
+   * same code, no stranger took a seat in it. Show it on every device before
+   * the key is used (README, "What the application must do").
+   */
+  fingerprintCode(): string {
+    return formatFingerprint(this.inner.fingerprint())
+  }
   free(): void {
     this.inner.free()
   }
+}
+
+const formatFingerprint = (fingerprint: Uint8Array): string => {
+  const code = wasm.fingerprintCode(fingerprint)
+  if (code === undefined) throw new OmeError(OmeErrorCode.State, 'invalid session state: a fingerprint is 32 bytes long')
+  return code
 }
 
 /** An ECDSA (secp256k1) key share of this engine. Bytes start with the magic `OMEK`. */
@@ -157,6 +182,84 @@ class KeygenSession<W extends WasmKeyshare> implements MpcSession<MpcKeyshare> {
 }
 
 /** Signing session. Errors are thrown from `inputMessage` and again from `finish`. */
+/** A keygen session of this engine: what `MpcSession` asks for, with nothing left optional or asynchronous. */
+type StartedKeygenSession = {
+  outputMessage(): MpcMessage | undefined
+  inputMessage(msg: Uint8Array): boolean
+  finish(): MpcKeyshare
+  free(): void
+}
+
+/**
+ * An EdDSA keygen session that cannot start yet. It belongs to a vault
+ * creation, so it is bound to the devices of the vault's ECDSA key, and this
+ * device's ECDSA keygen has not finished (the SDK's `tssBatching` option
+ * starts both keygens together). Until the device keys are there it sends
+ * nothing and keeps what arrives; then it runs as an ordinary bound session.
+ */
+class WaitingKeygenSession implements MpcSession<MpcKeyshare> {
+  private session: StartedKeygenSession | undefined
+  private failure: OmeError | undefined
+  private kept: Uint8Array[] = []
+  private freed = false
+
+  constructor(
+    /** Is `msg` an EdDSA keygen message of this vault creation? */
+    private readonly isMine: (msg: Uint8Array) => boolean,
+    private readonly onFree: () => void
+  ) {}
+
+  /** The device keys are there: run as `session` from now on. */
+  start(session: StartedKeygenSession): void {
+    if (this.freed || this.failure || this.session) {
+      session.free()
+      return
+    }
+    this.session = session
+    const kept = this.kept
+    this.kept = []
+    for (const msg of kept) session.inputMessage(msg)
+  }
+
+  /** It will never start. Like a failed keygen session: "complete", and `finish()` throws. */
+  fail(error: OmeError): void {
+    if (this.session || this.failure) return
+    this.failure = error
+    this.kept = []
+  }
+
+  outputMessage(): MpcMessage | undefined {
+    return this.session?.outputMessage()
+  }
+
+  inputMessage(msg: Uint8Array): boolean {
+    if (this.session) return this.session.inputMessage(msg)
+    if (this.failure || this.freed) return true
+    if (msg.length <= MAX_EARLY_MESSAGE_BYTES && this.kept.length < MAX_EARLY_MESSAGES && this.isMine(msg)) {
+      this.kept.push(Uint8Array.from(msg))
+    }
+    return false
+  }
+
+  finish(): MpcKeyshare {
+    if (this.session) return this.session.finish()
+    if (this.failure) throw this.failure
+    throw new OmeError(
+      OmeErrorCode.State,
+      'invalid session state: the EdDSA key generation of this vault waits for the ECDSA key generation of the ' +
+        'same vault creation, which has not finished on this device'
+    )
+  }
+
+  free(): void {
+    if (this.freed) return
+    this.freed = true
+    this.kept = []
+    if (this.session) this.session.free()
+    else this.onFree()
+  }
+}
+
 class SignSession implements MpcSession<Uint8Array> {
   private failure: OmeError | undefined
   private freed = false
@@ -287,15 +390,22 @@ const MAX_CEREMONIES = 64
 const DEVICE_KEYS_LIFETIME_MS = 15 * 60 * 1000
 type Ceremony = {
   /**
-   * How the EdDSA keygen of this ceremony runs, decided when its first
-   * session is created and kept for every retry: all devices must use the
-   * same kind of session, and a retry must not change it on one device only.
+   * How the EdDSA keygen of this ceremony runs. The setup decides it (see
+   * `startEddsaKeygen`), so every device and every retry gets the same kind.
    */
   mode?: 'bound' | 'free'
   /** This device's keys from the ECDSA keygen. SECRET, lives in WebAssembly memory. */
   keys?: wasm.DeviceKeys
   /** When `keys` were stored (`Date.now()`). */
   keysSince?: number
+  /** The EdDSA keygen session that waits for `keys` (the latest one asked for), and how to start it. */
+  waiting?: { session: WaitingKeygenSession; start: (devices: wasm.DeviceKeys) => StartedKeygenSession }
+  /**
+   * No bound EdDSA keygen can run for this vault creation any more: its
+   * EdDSA key exists, or the device keys ran out. A new ECDSA keygen on the
+   * setup opens it again.
+   */
+  closed?: boolean
 }
 
 // Key shares this engine has handed out, by key id: who holds the key and
@@ -337,6 +447,30 @@ export class OpenMpcEngine implements MpcEngine {
   version(): string {
     this.assertReady()
     return wasm.engineVersion()
+  }
+
+  /**
+   * The fingerprint of a vault: one value for its ECDSA and its EdDSA key
+   * together, as 32 bytes and as a code of eight groups of five digits.
+   *
+   * Show the code on every device when a vault has been created, and use the
+   * vault only after the people at the devices have seen the same code on
+   * all of them. That is the check that closes the gap the first message of
+   * a key generation leaves open (it cannot be authenticated: the devices do
+   * not know each other's keys yet). Each device finds its own key in its own
+   * seat, so if all devices of the vault show the same code, every seat is
+   * taken by one of them and none by a stranger. Not secret.
+   */
+  vaultFingerprint(ecdsa: MpcKeyshare, eddsa: MpcKeyshare): { bytes: Uint8Array; code: string } {
+    this.assertReady()
+    if (!(ecdsa instanceof OmeEcdsaKeyshare) || !(eddsa instanceof OmeEddsaKeyshare)) {
+      throw new OmeError(
+        OmeErrorCode.BadKeyshare,
+        'bad key share: vaultFingerprint takes an ECDSA and an EdDSA key share of this engine, in this order'
+      )
+    }
+    const bytes = wasm.vaultFingerprint(ecdsa.inner, eddsa.inner)
+    return { bytes, code: formatFingerprint(bytes) }
   }
 
   /** Parties banned from signing with the key `keyIdHex` (in-memory view). */
@@ -421,8 +555,8 @@ export class OpenMpcEngine implements MpcEngine {
   /**
    * Device keys are not kept for ever: an application that only creates
    * ECDSA keys never starts the EdDSA keygen they wait for. A record whose
-   * keys ran out stays "bound", so an EdDSA keygen that comes too late is
-   * refused instead of running unbound.
+   * keys ran out is closed, so an EdDSA keygen that comes too late is
+   * refused instead of waiting for keys that will not come.
    */
   private expireDeviceKeys(): void {
     const now = Date.now()
@@ -430,6 +564,7 @@ export class OpenMpcEngine implements MpcEngine {
       if (record.keys && now - (record.keysSince ?? 0) >= DEVICE_KEYS_LIFETIME_MS) {
         OpenMpcEngine.dropKeys(record)
         record.mode = 'bound'
+        record.closed = true
       }
     }
   }
@@ -457,46 +592,92 @@ export class OpenMpcEngine implements MpcEngine {
 
   private forgetCeremony(key: string): void {
     const record = this.ceremonies.get(key)
-    if (record) OpenMpcEngine.dropKeys(record)
+    if (record) {
+      OpenMpcEngine.dropKeys(record)
+      record.waiting?.session.fail(
+        new OmeError(
+          OmeErrorCode.State,
+          'invalid session state: this vault creation is no longer tracked by the engine. Start the vault creation again.'
+        )
+      )
+      record.waiting = undefined
+    }
     this.ceremonies.delete(key)
   }
 
   /**
-   * How the EdDSA keygen of the vault creation `key` runs
-   * (`spec/04-eddsa-frost.md` §2.5).
+   * Starts an EdDSA keygen session (`spec/04-eddsa-frost.md` §2.5 and §4.1).
+   * The setup decides which kind:
    *
-   * "bound": this device's ECDSA keygen of the same vault creation had
-   * finished when the EdDSA keygen was first started. That is the SDK's
-   * default order. The session then accepts only messages from the devices
-   * that hold the ECDSA key, from the first round on.
+   * "bound": the setup is an ECDSA keygen setup. That is how the SDK creates
+   * a vault: it hands the setup of the vault's ECDSA keygen to the EdDSA
+   * keygen too. The session then accepts only messages from the devices that
+   * hold the vault's ECDSA key, from the first round on. It needs this
+   * device's keys from the ECDSA keygen of the same setup:
+   *   - they are there (the SDK's default order, one keygen after the
+   *     other): the session starts at once;
+   *   - they are not there yet (the SDK's `tssBatching` order, both keygens
+   *     together): the session waits for them, see `WaitingKeygenSession`.
+   *     If the ECDSA keygen never finishes on this device, the session never
+   *     starts and the SDK's keygen loop runs into its timeout;
+   *   - they were there and are gone (the vault already has its EdDSA key,
+   *     or 15 minutes went by): refused.
+   * A bound keygen never falls back to the other kind.
    *
-   * "free": everything else: an EdDSA keygen on its own, or the SDK's
-   * `tssBatching` order, in which both keygens start together and there is
-   * nothing to bind to yet. Trust on first use, as for the ECDSA keygen.
-   *
-   * Decided once per vault creation: the devices must all use the same kind
-   * of session, and a retry on one device must not change the kind.
+   * "free": the setup is an EdDSA keygen setup: a key on its own, not part
+   * of a vault creation. Trust on first use, as for the ECDSA keygen.
    */
-  private decideEddsaKeygenMode(key: string): Ceremony {
+  private startEddsaKeygen(
+    setup: Uint8Array,
+    localPartyId: string,
+    start: (devices?: wasm.DeviceKeys) => StartedKeygenSession
+  ): StartedKeygenSession {
+    const key = OpenMpcEngine.ceremonyKey(setup, localPartyId)
+    if (wasm.setupKind(setup) !== MessageKind.EcdsaKeygen) {
+      // An EdDSA keygen setup, or no keygen setup at all (then `start` says so).
+      const session = start()
+      this.ceremony(key).mode = 'free'
+      return session
+    }
     const record = this.ceremony(key)
-    if (!record.mode) record.mode = record.keys ? 'bound' : 'free'
-    if (record.mode === 'bound' && !record.keys) {
-      // Never fall back to trust on first use without the caller knowing.
+    if (record.closed) {
       throw new OmeError(
         OmeErrorCode.State,
         'invalid session state: the EdDSA key of this vault creation was already generated, or the device keys ' +
           'of its ECDSA key generation are no longer kept. Start the vault creation again.'
       )
     }
-    return record
+    if (record.keys) {
+      const session = start(record.keys)
+      record.mode = 'bound'
+      return session
+    }
+    // Nothing to bind to yet. Check the setup and the name now, so that a
+    // mistake in them does not hide behind the waiting.
+    call(() => new wasm.EddsaKeygenSession(setup, localPartyId)).free()
+    record.mode = 'bound'
+    record.waiting?.session.fail(
+      new OmeError(
+        OmeErrorCode.State,
+        'invalid session state: a newer EdDSA key generation session of this vault creation took its place'
+      )
+    )
+    const session = new WaitingKeygenSession(
+      msg => wasm.isEddsaKeygenMessageFor(setup, msg),
+      () => {
+        if (record.waiting?.session === session) record.waiting = undefined
+      }
+    )
+    record.waiting = { session, start }
+    return session
   }
 
   /**
-   * How the EdDSA keygen of the vault creation `(setup, localPartyId)` runs
-   * on this device: "bound" to the devices of the vault's ECDSA key, or
-   * "free" (trust on first use). `undefined`: not decided yet (no EdDSA
-   * keygen was started). "bound" does not mean that it succeeded, only that
-   * no other kind is run for this vault creation.
+   * How the EdDSA keygen on `setup` runs on this device: "bound" to the
+   * devices of the vault's ECDSA key (the setup is the vault's ECDSA keygen
+   * setup), or "free" (a key on its own, trust on first use). `undefined`:
+   * no EdDSA keygen was asked for yet. "bound" does not mean that it
+   * succeeded or even started, only that no other kind runs on this setup.
    */
   eddsaKeygenMode(setup: Uint8Array, localPartyId: string): 'bound' | 'free' | undefined {
     return this.ceremonies.get(OpenMpcEngine.ceremonyKey(setup, localPartyId))?.mode
@@ -506,8 +687,16 @@ export class OpenMpcEngine implements MpcEngine {
     half: Half<W>,
     hooks: {
       setAside?: (setup: Uint8Array, localPartyId: string) => (msg: Uint8Array) => boolean
-      /** The device keys to bind the key generation to, if any. Called before the session is made. */
-      devicesFor?: (setup: Uint8Array, localPartyId: string) => wasm.DeviceKeys | undefined
+      /**
+       * Decides how a keygen session is started. `start` makes the session,
+       * bound to the device keys it is given, if any. Without this hook every
+       * keygen session is started at once and unbound.
+       */
+      keygen?: (
+        setup: Uint8Array,
+        localPartyId: string,
+        start: (devices?: wasm.DeviceKeys) => StartedKeygenSession
+      ) => StartedKeygenSession
       afterKeygenStart?: (setup: Uint8Array, localPartyId: string, session: MpcSession<MpcKeyshare>) => void
       /** Called with the key share when `finish()` of a keygen session hands it out. */
       afterKeygenFinish?: (key: string, share: W) => void
@@ -526,22 +715,25 @@ export class OpenMpcEngine implements MpcEngine {
         return call(() => half.keygenSetup(keyId ?? undefined, threshold, partyIds))
       },
 
-      createKeygenSession: (setup, localPartyId) => {
+      createKeygenSession: (setupBytes, localPartyId) => {
         this.assertReady()
-        const devices = hooks.devicesFor?.(setup, localPartyId)
-        const inner = call(() => half.keygenSession(setup, localPartyId, devices))
-        // The caller may change `setup` later; the name of the ceremony is fixed now.
+        // The caller may change its array later, and a session may start later than now.
+        const setup = Uint8Array.from(setupBytes)
         const key = OpenMpcEngine.ceremonyKey(setup, localPartyId)
-        const session = new KeygenSession<W>(
-          inner,
-          share => {
-            hooks.afterKeygenFinish?.(key, share)
-            return this.remember(new half.Share(share))
-          },
-          hooks.setAside?.(setup, localPartyId)
-        )
-        hooks.afterKeygenStart?.(setup, localPartyId, session)
-        return session
+        const start = (devices?: wasm.DeviceKeys): StartedKeygenSession => {
+          const inner = call(() => half.keygenSession(setup, localPartyId, devices))
+          const session = new KeygenSession<W>(
+            inner,
+            share => {
+              hooks.afterKeygenFinish?.(key, share)
+              return this.remember(new half.Share(share))
+            },
+            hooks.setAside?.(setup, localPartyId)
+          )
+          hooks.afterKeygenStart?.(setup, localPartyId, session)
+          return session
+        }
+        return hooks.keygen ? hooks.keygen(setup, localPartyId, start) : start()
       },
 
       signSetup: (keyId, chainPath, message, partyIds) => {
@@ -649,13 +841,17 @@ export class OpenMpcEngine implements MpcEngine {
         afterKeygenStart: (setup, localPartyId) => {
           const key = OpenMpcEngine.ceremonyKey(setup, localPartyId)
           this.early.delete(key)
-          // The device keys of an older attempt are of no use any more. A
-          // "bound" EdDSA keygen was bound to them, so that is over too. A
-          // "free" one stays as it is: with `tssBatching` both keygens retry
-          // side by side, and the EdDSA keygen must not change its kind.
+          // The device keys of an older attempt are of no use any more, and
+          // an EdDSA keygen that was bound to them is over too. An EdDSA
+          // session that still waits (with `tssBatching` both keygens retry
+          // side by side) goes on waiting, now for the keys of this attempt.
           const record = this.ceremonies.get(key)
-          if (record?.mode === 'free') OpenMpcEngine.dropKeys(record)
-          else this.forgetCeremony(key)
+          if (record?.waiting) {
+            OpenMpcEngine.dropKeys(record)
+            record.closed = false
+          } else {
+            this.forgetCeremony(key)
+          }
         },
         // The ECDSA keygen confirmed who the devices of this vault are: every
         // device proved that it holds its channel key. Keep this device's
@@ -663,10 +859,19 @@ export class OpenMpcEngine implements MpcEngine {
         afterKeygenFinish: (key, share) => {
           const record = this.ceremony(key)
           OpenMpcEngine.dropKeys(record)
-          // An EdDSA keygen that already runs "free" stays so; nothing to keep.
-          if (record.mode !== 'free') {
-            record.keys = share.deviceKeys()
-            record.keysSince = Date.now()
+          const keys = share.deviceKeys()
+          record.keys = keys
+          record.keysSince = Date.now()
+          record.closed = false
+          // An EdDSA keygen session that was waiting for these keys starts now.
+          const waiting = record.waiting
+          if (waiting) {
+            record.waiting = undefined
+            try {
+              waiting.session.start(waiting.start(keys))
+            } catch (error) {
+              waiting.session.fail(toOmeError(error))
+            }
           }
         },
       }
@@ -698,18 +903,20 @@ export class OpenMpcEngine implements MpcEngine {
         shareFromBytes: bytes => wasm.EddsaKeyshare.fromBytes(bytes),
       },
       {
-        // The SDK creates a vault's two keys one after the other on the same
-        // setup. The EdDSA keygen then runs among the devices the ECDSA keygen
-        // confirmed, and nobody else can take a seat in it (second review,
-        // finding 8).
-        devicesFor: (setup, localPartyId) =>
-          this.decideEddsaKeygenMode(OpenMpcEngine.ceremonyKey(setup, localPartyId)).keys,
+        // The SDK creates a vault's two keys on the same setup, the ECDSA
+        // keygen setup. The EdDSA keygen then runs among the devices the ECDSA
+        // keygen confirmed, and nobody else can take a seat in it (second
+        // review, finding 8), in whichever order the SDK starts the two.
+        keygen: (setup, localPartyId, start) => this.startEddsaKeygen(setup, localPartyId, start),
         // The vault has both keys: the device keys have done their work. The
-        // record stays "bound" without keys, so that a further EdDSA keygen
-        // of this vault creation is refused instead of running unbound.
+        // record is closed, so that a further EdDSA keygen of this vault
+        // creation is refused.
         afterKeygenFinish: key => {
           const record = this.ceremonies.get(key)
-          if (record?.mode === 'bound') OpenMpcEngine.dropKeys(record)
+          if (record?.mode === 'bound') {
+            OpenMpcEngine.dropKeys(record)
+            record.closed = true
+          }
         },
         afterKeygenStart: (setup, localPartyId, session) => {
           const key = OpenMpcEngine.ceremonyKey(setup, localPartyId)

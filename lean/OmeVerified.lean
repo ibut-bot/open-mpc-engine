@@ -12,6 +12,8 @@ in `OmeSpec/` says.
   `Delivery`   `route`, `plausible_size`
   `EndToEnd`   the Rust results put into the protocol theorems of `OmeSpec`
   `Codec`      the byte reader `Cursor` and `parse_envelope` (no assumption at all)
+  `Envelope`   what `parse_envelope` accepts, in terms of the envelope read at the fixed offsets
+  `Secp256k1`  the end-to-end results for the concrete curve and its executable definitions
 -/
 import OmeVerified.FieldSpec
 import OmeVerified.Arith
@@ -19,3 +21,5 @@ import OmeVerified.Lagrange
 import OmeVerified.Delivery
 import OmeVerified.EndToEnd
 import OmeVerified.Codec
+import OmeVerified.Envelope
+import OmeVerified.Secp256k1

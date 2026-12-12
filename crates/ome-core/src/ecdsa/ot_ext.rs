@@ -28,6 +28,7 @@ use crate::error::Error;
 use crate::group::Scalar;
 use crate::hash::{h, h2s};
 use crate::prg::Prg;
+use subtle::{Choice, ConditionallySelectable};
 use zeroize::Zeroize;
 
 /// Extra OTs consumed by the consistency check (`128 + λ_s` bits).
@@ -274,6 +275,14 @@ pub fn bob_extend(prg: &mut Prg, setup: &OtReceiverSetup, osid: &[u8; 32], beta:
     Some((state, BobExtMessage { nonce, u, verify_x, verify_t }))
 }
 
+/// `0xFF` if bit `i` of `delta` is 1, `0x00` if it is 0. `Choice::from` hides the
+/// bit from the optimiser; a hand-written `0 - bit` mask was compiled to a branch
+/// on the bit (seen in the shipped WebAssembly).
+#[inline]
+fn delta_mask(delta: &[u8; 32], i: usize) -> u8 {
+    u8::conditional_select(&0, &0xFF, Choice::from((delta[i >> 3] >> (i & 7)) & 1))
+}
+
 /// Alice's step. `salt` must be 32 fresh random bytes; Bob needs it to finish.
 /// `None` means the consistency check failed: Bob cheated (see module docs).
 pub fn alice_extend(setup: &OtSenderSetup, osid: &[u8; 32], msg: &BobExtMessage, salt: &[u8; 32]) -> Option<EoteSender> {
@@ -284,7 +293,7 @@ pub fn alice_extend(setup: &OtSenderSetup, osid: &[u8; 32], msg: &BobExtMessage,
     // q_i = Δ_i·u_i ⊕ PRG(seed_i)  (= t0_i ⊕ Δ_i·x for an honest Bob)
     let mut q = Vec::with_capacity(BASE_OTS);
     for i in 0..BASE_OTS {
-        let mask = 0u8.wrapping_sub((setup.delta[i >> 3] >> (i & 7)) & 1);
+        let mask = delta_mask(&setup.delta, i);
         let mut row = expand(&esid, i, &setup.seeds[i]);
         for b in 0..ROW_BYTES {
             row[b] ^= msg.u[i][b] & mask;
@@ -295,7 +304,7 @@ pub fn alice_extend(setup: &OtSenderSetup, osid: &[u8; 32], msg: &BobExtMessage,
     let (chi1, chi2) = challenges(&esid, &msg.u);
     let mut diff = 0u8;
     for i in 0..BASE_OTS {
-        let mask = 0u8.wrapping_sub((setup.delta[i >> 3] >> (i & 7)) & 1);
+        let mask = delta_mask(&setup.delta, i);
         let lhs = check_value(&q[i], &chi1, &chi2);
         for b in 0..FE_BYTES {
             diff |= lhs[b] ^ msg.verify_t[i][b] ^ (msg.verify_x[b] & mask);

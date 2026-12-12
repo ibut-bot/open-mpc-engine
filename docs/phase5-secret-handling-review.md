@@ -53,6 +53,21 @@ integration tests and 146 TypeScript tests pass. The demo passes.
 
 ## What was not fixed, and why
 
+**Later (completion round, 2026-12-12).** The compiled WebAssembly was read
+([wasm-inspection.md](wasm-inspection.md)). What that changed in the table below:
+
+- **T3, T4: settled, and it was a real defect.** The compiler had turned the three hand-written
+  masks (`gf208::mul`, two in `alice_extend`) into branches on secret bits. They now go through
+  `subtle`, and the rebuilt module has no such branch.
+- **Z6, Z10, Z11, Z12, Z15: closed for the WebAssembly build**, not one by one but by two
+  general measures: the module's allocator zeroes every block it frees, and every entry point
+  overwrites the stack it used. A test searches the module's whole memory for the secrets of a
+  vault after it was released and finds none (before: 15 of 72 values). Named copies (Z6,
+  Z11) are also wiped in the source. In a native build these rows remain as written.
+- T5, R2 and R3 are unchanged.
+
+The table as it was written in Phase 5:
+
 | # | Finding | Why it is open |
 |---|---|---|
 | Z6 (rest) | A few stack copies of secrets are not wiped: the `[r, sk]` input array of the multiplication (`ecdsa/sign.rs`), the proof-of-knowledge nonce in key generation, hash outputs used as pads. | Stack residue that later calls overwrite. Wiping a local does not remove copies the compiler made, so the gain is small. Left for the audit to rank. |

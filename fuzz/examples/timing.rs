@@ -26,6 +26,9 @@ fn main() {
     for v in 0..EddsaKeygen::VARIANTS {
         time::<EddsaKeygen>(v);
     }
+    for v in 0..EddsaKeygenBound::VARIANTS {
+        time::<EddsaKeygenBound>(v);
+    }
     for v in 0..EddsaSign::VARIANTS {
         time::<EddsaSign>(v);
     }

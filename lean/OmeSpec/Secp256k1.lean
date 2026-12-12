@@ -13,29 +13,21 @@ coordinates at run time, and the functions that mirror the Rust core:
   `tweakKey`               ↔ `derive` (the key part)    (bip32.rs)
   `interpolateAtZero`      ↔ `interpolate_points_at_zero` (poly.rs)
 
-ASSUMPTIONS (the only axioms of this project, see `p_prime`, `q_prime`):
-the field size and the group order of secp256k1 are prime numbers.
+NO ASSUMPTIONS: that the field size `p` and the group order `q` are prime
+numbers was an axiom here until the assurance round. It is now proved
+(`p_prime`, `q_prime` in `Secp256k1Primes.lean`, where `p` and `q` are defined).
 -/
 import Mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point
 import Mathlib.Algebra.Field.ZMod
 import Mathlib.Data.ZMod.Basic
 import OmeSpec.Shamir
 import OmeSpec.Ecdsa
+import OmeSpec.Secp256k1Primes
 
 namespace OmeSpec.Secp256k1
 
-/-- Size of the coordinate field: `2^256 − 2^32 − 977`. -/
-def p : ℕ := 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-
-/-- Order of the group (number of points on the curve). -/
-def q : ℕ := 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-
-/-- ASSUMPTION: `p` is prime. A standard fact (SEC 2, §2.4.1) that is not proved
-in Lean here; a primality certificate would remove this axiom. -/
-axiom p_prime : Nat.Prime p
-
-/-- ASSUMPTION: `q` is prime. Same remark as for `p_prime`. -/
-axiom q_prime : Nat.Prime q
+/-! The constants `p` (size of the coordinate field) and `q` (order of the group) and the
+theorems `p_prime`, `q_prime` are in `Secp256k1Primes.lean`. -/
 
 instance : Fact (Nat.Prime p) := ⟨p_prime⟩
 instance : Fact (Nat.Prime q) := ⟨q_prime⟩

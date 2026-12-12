@@ -48,9 +48,38 @@ open OmeSpec
 #print axioms Codec.decode_encode
 #print axioms Codec.encode_decode
 #print axioms Codec.decode_layout
--- The concrete curve: these depend on the two stated assumptions.
+-- The concrete curve. Until the assurance round these depended on two axioms
+-- (`p_prime`, `q_prime`). Both are now theorems, proved by certificates.
+#print axioms OmeSpec.Secp256k1.p_prime
+#print axioms OmeSpec.Secp256k1.q_prime
 #print axioms OmeSpec.Secp256k1.ecdsaVerify
 #print axioms OmeSpec.Secp256k1.assemble
 #print axioms OmeSpec.Secp256k1.G_on_curve
 #print axioms OmeSpec.Secp256k1.G_ne_zero
 #print axioms OmeSpec.Secp256k1.assemble_belongs_to_R
+-- The group order (`OmeSpec/Secp256k1Order.lean`).
+#print axioms OmeSpec.Secp256k1.q_smul_G
+#print axioms OmeSpec.Secp256k1.addOrderOf_G
+#print axioms OmeSpec.Secp256k1.no_two_torsion
+#print axioms OmeSpec.Secp256k1.card_point
+#print axioms OmeSpec.Secp256k1.q_smul
+#print axioms OmeSpec.Secp256k1.card_solutions
+-- The protocol theorems for the concrete curve (`OmeSpec/Secp256k1Group.lean`).
+#print axioms OmeSpec.Secp256k1.instModule
+#print axioms OmeSpec.Secp256k1.mulG_bijective
+#print axioms OmeSpec.Secp256k1.shareIsValid_iff
+#print axioms OmeSpec.Secp256k1.shareIsValid_any_dealer
+#print axioms OmeSpec.Secp256k1.shareIsValid_existsUnique
+#print axioms OmeSpec.Secp256k1.keygen_quorum_reconstructs_key
+#print axioms OmeSpec.Secp256k1.keygen_pkShares_interpolate
+#print axioms OmeSpec.Secp256k1.keygen_quorums_agree
+#print axioms OmeSpec.Secp256k1.keygen_secret_key_unique
+#print axioms OmeSpec.Secp256k1.ecdsaVerify_iff
+#print axioms OmeSpec.Secp256k1.ecdsaVerify_mulG_iff
+#print axioms OmeSpec.Secp256k1.ecdsaVerify_of_signing_equation
+#print axioms OmeSpec.Secp256k1.ecdsaVerify_neg
+#print axioms OmeSpec.Secp256k1.combined_signature_ecdsaVerify
+#print axioms OmeSpec.Secp256k1.assemble_sound
+#print axioms OmeSpec.Secp256k1.assemble_honest
+#print axioms OmeSpec.Secp256k1.tweakKey_mulG
+#print axioms OmeSpec.Secp256k1.joint_child_key

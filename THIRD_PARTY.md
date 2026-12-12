@@ -1,6 +1,7 @@
 # Third-party code
 
 Everything in this repository was written for this project, except the parts listed here.
+The project's own licence is MIT ([LICENSE](LICENSE)).
 
 ## 0xCarbon/DKLs23 (adapted source)
 
@@ -8,7 +9,9 @@ Everything in this repository was written for this project, except the parts lis
 - Copyright © 2024 0xCarbon
 - License: MIT OR Apache-2.0. Full texts, as shipped by upstream:
   [licenses/0xCarbon-DKLs23-LICENSE-MIT](licenses/0xCarbon-DKLs23-LICENSE-MIT),
-  [licenses/0xCarbon-DKLs23-LICENSE-APACHE](licenses/0xCarbon-DKLs23-LICENSE-APACHE)
+  [licenses/0xCarbon-DKLs23-LICENSE-APACHE](licenses/0xCarbon-DKLs23-LICENSE-APACHE).
+  This repository uses the files under the MIT choice; upstream's copyright notice stays with
+  them, which is the one condition MIT sets.
 
 Five files of `crates/ome-core/src/ecdsa/` are adapted from it. Each says so in its header.
 
@@ -93,6 +96,23 @@ is MIT, Apache-2.0 or a choice that includes one of them (checked 2026-12-12 wit
 - **Read at run time from the SDK checkout, not copied:** the 31 fixture files in
   `packages/core/mpc/keysign/tests/fixtures/mobile/` and the SDK's transaction code;
   `@trustwallet/wallet-core` (Apache-2.0) through the SDK.
+- **Executed by the test as second implementations** (`test/secondImplementations.ts`), loaded
+  by path from the SDK checkout's `node_modules`; not copied, not a dependency of this
+  package, not shipped. Versions and licences as stated in each package's `package.json`:
+
+  | Package | Version | Licence | Used for |
+  |---|---|---|---|
+  | `@cosmjs/proto-signing`, `@cosmjs/amino`, `@cosmjs/crypto`, `@cosmjs/encoding` | 0.39.0 | Apache-2.0 | Cosmos SDK chains |
+  | `cosmjs-types` | 0.11.0 | Apache-2.0 | Cosmos SDK chains |
+  | `ripple-binary-codec`, `ripple-keypairs` | 2.11.0, 3.0.0 | ISC | XRP Ledger |
+  | `@mysten/sui` | 2.22.1 | Apache-2.0 | Sui |
+  | `@ton/core`, `@ton/crypto` | 0.63.1, 3.3.0 | MIT | TON |
+  | `@polkadot/types`, `@polkadot/util`, `@polkadot/util-crypto` | 17.0.2, 14.0.3, 14.0.3 | Apache-2.0 | Polkadot, Bittensor |
+  | `borsh` | 0.7.0 | Apache-2.0 | NEAR (reader only) |
+  | `cbor-x`, `bech32` | 1.6.6, 2.0.0 | MIT | Cardano |
+
+  ISC is a permissive licence outside this project's "MIT or Apache-2.0" rule; like the other
+  packages in this table it is a test-time tool that the engine never links.
 
 ## Lean specification (`lean/`, not part of the engine)
 
@@ -137,3 +157,9 @@ WebAssembly module or put into the npm package.
 Our own code, no dependencies by default. With the `k256` feature it links `k256` (see "Rust
 crates" above).
 
+## Inspection of the compiled module (`tools/wasm-inspect/`, not part of the engine)
+
+- **Tool, not in the repository:** `llvm-objdump` as shipped with the Rust toolchain
+  `nightly-2026-11-25` (LLVM, Apache-2.0 with LLVM exceptions). It disassembles the WebAssembly
+  module. `tools/wasm-inspect/*.py` are our own scripts; they read its output and use only
+  Python's standard library.

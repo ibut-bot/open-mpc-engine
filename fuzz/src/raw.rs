@@ -105,10 +105,11 @@ fn same_for_receiver(a: &[u8], b: &[u8], me: usize) -> bool {
         && x.auth[own.clone()] == y.auth[own]
 }
 
-/// The errors bytes from outside may cause: none in a signing; in a key
+/// The errors bytes from outside may cause: none where the first round is
+/// authenticated (a signing, a bound key generation); in a free-standing key
 /// generation the two that blame nobody.
-fn harmless(keygen: bool, e: &Error) -> bool {
-    keygen && matches!(e, Error::Conflict(_) | Error::Inconsistent(_))
+fn harmless(open_keygen: bool, e: &Error) -> bool {
+    open_keygen && matches!(e, Error::Conflict(_) | Error::Inconsistent(_))
 }
 
 fn fnv(data: &[u8]) -> u64 {
@@ -126,7 +127,7 @@ pub fn run<P: Proto>(data: &[u8], continue_one_in: u64) {
     let Some((&first, rest)) = data.split_first() else { return };
     let variant = first % P::VARIANTS;
     let w = P::world(variant);
-    let keygen = P::common(w).keygen;
+    let keygen = P::common(w).keygen && !P::common(w).bound;
     let honest = transcript::<P>(variant);
     let mut s = P::session(w, 0, 0);
     let mut sent = Vec::new();

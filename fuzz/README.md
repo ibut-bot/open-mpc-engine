@@ -102,13 +102,15 @@ that repairs the length field and the checksum after most mutations.
 
 ### A session's first contact with hostile bytes
 
-`raw_ecdsa_keygen`, `raw_ecdsa_sign`, `raw_eddsa_keygen`, `raw_eddsa_sign`.
+`raw_ecdsa_keygen`, `raw_ecdsa_sign`, `raw_eddsa_keygen`, `raw_eddsa_sign`,
+`raw_eddsa_keygen_bound`.
 
 A fresh session is given up to twelve arbitrary messages. The corpus starts
 from the genuine messages of an honest run, so the fuzzer mutates real
-messages. Checked: no panic; the bytes never make a signing session fail, and
-make a key generation fail only with `Conflict` or `Inconsistent`, the two
-errors that blame nobody (its first round is not authenticated); the session
+messages. Checked: no panic; the bytes never make a signing session or a bound
+EdDSA key generation fail (every round of those is authenticated), and make a
+free-standing key generation fail only with `Conflict` or `Inconsistent`, the
+two errors that blame nobody (its first round is not authenticated); the session
 finishes only if every genuine message was among the bytes, unchanged in
 everything this receiver can check (a broadcast carries one tag per receiver,
 and a receiver checks only its own); and afterwards the honest run still goes
@@ -143,8 +145,9 @@ There are three kinds of adversary:
   the sum over all parties changes sign, which uses the other parties'
   broadcasts of that round) and seals it again. The changed message is
   authentic, so it reaches the checks behind the authentication.
-- **A second session in a party's name** (signing only in these four targets):
-  the same device after a restart.
+- **A second session in a party's name** (signing only in these four targets;
+  the bound EdDSA key generation below has it too): the same device after a
+  restart.
 
 Checked after every run:
 
@@ -194,6 +197,67 @@ check exactly that:
 - apart from `Conflict`, `Inconsistent` and the limits below, no listed device
   ends with an error, and either all listed devices finish or none does.
 
+### The EdDSA key generation that is bound to an ECDSA key
+
+`net_eddsa_keygen_bound`, `seat_eddsa_keygen_bound` (and `raw_eddsa_keygen_bound`
+in the first-contact group).
+
+`EddsaKeygenSession::new_bound` (spec 04 §2.5) makes an EdDSA key for the
+devices of an ECDSA key that exists already. Every round, the first one
+included, is sealed and authenticated with the channel keys of the ECDSA
+ceremony. The fresh channel key inside the first message is only content; it
+is what the new EdDSA key share records. So the harness knows two keys per
+party here: `Common::chan_sk` / `chan_pk` seal and authenticate the messages,
+and `Common::share_pk` is what a finished key share must hold.
+
+There are four variants. In three (2-of-2, 2-of-3, 3-of-3) the ECDSA key shares
+the sessions are bound to are written by a "dealer" inside the harness and
+loaded with `EcdsaKeyshare::from_bytes`, which costs nothing; in the fourth
+(2-of-3) they come from a real ECDSA key generation.
+
+The adversaries:
+
+- **The relay**, as in the other session targets.
+- **A cheating party** (`net_`). It holds its ECDSA channel key, so its first
+  message can be changed and sealed again as well: cut, lengthened, emptied,
+  the fresh key replaced by bytes that are no point or by another valid key,
+  another commitment; for all receivers or for one.
+- **The same device after a restart** (`net_`): a second session with the
+  device's own keys and another attempt number.
+- **A stranger** (`seat_`, every run): a second session in a listed device's
+  name, made by somebody who holds what the relay holds. Two kinds, chosen by
+  the script: a free-standing session (`EddsaKeygenSession::new`) from the same
+  setup, or a session bound to ECDSA key shares of the stranger's own making
+  (same device names, same threshold, other keys). The stranger may also alter
+  its messages.
+
+Checked, on top of everything the other session targets check:
+
+- against the relay and against a stranger: **no device ends with an error**
+  (not `Conflict`, not `Inconsistent`, nobody is blamed); once every genuine
+  message has been delivered, **all devices have finished with the same key**;
+  and every finished key share records, for every device, exactly that
+  device's own fresh channel key, so **a stranger never has a seat**. None of
+  the three documented limits below is accepted: `OME_FUZZ_STRICT` makes no
+  difference to these targets;
+- a cheating party is **blamed by name** by every receiver that was given a
+  malformed first message (not 65 bytes, or a fresh key that is not a point) or
+  two different first messages of one attempt. A first message that is well
+  formed but changed (another key, another commitment, for one receiver or for
+  all) is never accepted: nobody who was given only the changed one finishes
+  (the engine's answer is `Inconsistent`, "parties saw different round-1
+  messages"). Nobody but the cheater is ever named;
+- a genuine first message of another attempt of the same device (the restart)
+  may end in the retryable `Conflict`, as in a signing.
+
+To see that these rules can fail, `OME_FUZZ_SELFTEST=stranger-has-keys` gives
+the "stranger" of `seat_eddsa_keygen_bound` the real device's keys. The target
+must then stop at once, because devices report `Conflict`:
+
+```sh
+OME_FUZZ_SELFTEST=stranger-has-keys cargo +nightly-2026-11-25 fuzz run -s none seat_eddsa_keygen_bound -- -runs=0
+```
+
 ## Documented limits (`OME_FUZZ_STRICT`)
 
 Three outcomes are accepted by default because the specification lists them as
@@ -217,39 +281,111 @@ OME_FUZZ_STRICT=all ./run.sh seat_eddsa_keygen 120
 `reproducers/README.md` has one input for each of them, and the inputs for
 what was fixed on 2026-12-12.
 
+The three limits belong to the free-standing key generations (ECDSA, and EdDSA
+made with `EddsaKeygenSession::new`). The bound EdDSA key generation has none
+of them, and its targets fail on each of them whatever `OME_FUZZ_STRICT` says.
+
 ## Fixed seeds
 
 Every session object gets a fixed 32-byte seed (`proto::seed`), and the engine
 draws all its randomness from that seed, so a given input always behaves the
 same. The key shares used for signing come from one honest 2-of-3 key
-generation per process, with fixed seeds (about one second for ECDSA).
+generation per process, with fixed seeds (about one second for ECDSA in a
+plain release build, about five in a fuzzing build, about twelve under
+AddressSanitizer). One variant of the bound EdDSA key generation targets is
+bound to that ECDSA key, so in those targets the first input that asks for the
+variant pays for it; `run.sh` gives them 120 seconds per input for that reason.
+
+## The ECDSA key generation and its base OT (a test-only hook in the core)
+
+Almost all the time of an ECDSA key generation goes into the base OT: 256
+oblivious transfers with their proofs for every ordered pair of parties. With
+the ordinary session one honest 2-of-2 run takes about 1.5 s in a fuzzing
+build and a 2-of-3 run about 4.4 s, so the two whole-session targets used to
+manage one input every two to three seconds.
+
+`ome-core` has a cargo feature for this, `insecure-test-base-ot-memo`. It is
+off by default, nothing in the main workspace enables it (`crates/ome-wasm`
+included), and `fuzz/Cargo.toml` is the only place that does. It adds one
+constructor, `KeygenSession::new_insecure_test_memo`. A session made with it
+is the ordinary session in everything but one point: it keeps every base-OT
+computation of the process in a table and looks a result up instead of
+computing it a second time.
+
+- Nothing is faked. The first time a session needs a base OT it runs the real
+  functions of `ecdsa/base_ot.rs`, and the answer to a received base-OT
+  message (the OT setup, or the reason the sender is blamed) comes from the
+  same function, `base_ot_outcome`, that the ordinary session calls. Every
+  other check on a received message is the same code in both.
+- The table is keyed by the session's seed, session id and the pair of
+  parties, and by the exact bytes received. The harness uses fixed seeds, so
+  after the first run of a variant only a base-OT message that the adversary
+  really changed costs a computation.
+- It is insecure because the table holds secrets (the base-OT states and the
+  finished setups) and is never wiped, and because each base OT draws its
+  randomness from a generator derived from the session's one. A hooked session
+  therefore sends other bytes than `KeygenSession::new` with the same seed
+  (the base-OT part of round 2 only), and it interoperates with ordinary
+  sessions; `cargo test -p ome-core --features insecure-test-base-ot-memo
+  memo_tests` checks that, and that an altered base-OT message is blamed with
+  the same words in both.
+
+With the hook an honest run takes 13 ms (2-of-2) to 39 ms (3-of-3):
+
+| target | before (ordinary session) | with the hook, 2026-12-12 |
+|---|---|---|
+| `net_ecdsa_keygen` | 330 executions in 973 s, 0.3 per second | 11,966 executions in 301 s, 39 per second |
+| `seat_ecdsa_keygen` | 245 executions in 497 s, 0.5 per second | 7,005 executions in 241 s, 29 per second |
+
+(No sanitizer; three targets were running on the machine at the same time.)
+
+`OME_FUZZ_REAL_BASE_OT=1` makes the ECDSA key generation targets use the
+ordinary `KeygenSession::new` again, to check an input without the hook:
+
+```sh
+OME_FUZZ_REAL_BASE_OT=1 cargo +nightly-2026-11-25 fuzz run -s none net_ecdsa_keygen reproducers/net_ecdsa_keygen.late-forged-first-message
+```
+
+Sixteen checks follow the authentication in an ECDSA key generation. Before
+the hook, ten of them had never been made to fail by any input. After five
+minutes with the hook, inputs that the fuzzer found by itself make eight of
+those ten fail (count them with `OME_FUZZ_TRACE=1 <target binary> -runs=0
+corpus/net_ecdsa_keygen`):
+
+| check | reached |
+|---|---|
+| round-2 broadcast has the wrong length | yes |
+| round-2 private message has the wrong length | yes |
+| base-OT message does not parse | yes |
+| base-OT encryption proof failed | yes |
+| round-3 message has the wrong length | yes |
+| confirmation has the wrong length | yes |
+| parties derived different keys | yes |
+| parties saw different round-2 broadcasts | yes |
+| invalid polynomial commitment | no: the opening is compared with the round-1 commitment first, so this needs a cheater who commits to the bad point in round 1 already (see "What is not covered") |
+| the joint public key is the identity | no: one cheating party cannot get there, it would need a proof of knowledge for a key whose secret it does not know |
 
 ## What is not covered
 
-- **ECDSA key generation is slow** (0.4 s for 2-of-2, 1.2 s for 2-of-3 in a
-  plain release build, several times that in a fuzzing build; almost all of it
-  the base OT), so `net_ecdsa_keygen` and `seat_ecdsa_keygen` run one input
-  every two to three seconds. The feature `insecure-test-ot` does not help: it
-  only exposes `ecdsa::eote::ideal_eote()`, it does not replace the base OT
-  inside a session. A constructor that starts a key generation from a
-  ready-made OT setup (what `ot_ext::testutil::fake_setup` builds, today only
-  under `cfg(test)`) would make these targets about a hundred times faster.
-  `./coverage.sh` shows which lines the corpora reach. On 2026-12-12, ten of
-  the sixteen checks that follow the authentication in an ECDSA key generation
-  (wrong lengths, an invalid polynomial commitment, a base-OT message that
-  does not parse, a failed base-OT encryption proof, differing round-2
-  broadcasts, differing keys) had never been made to fail by any input.
-- **The bound EdDSA key generation** (`EddsaKeygenSession::new_bound`, spec 04
-  §2.5), which was added after these targets were written. `raw_eddsa_keygen`,
-  `net_eddsa_keygen` and `seat_eddsa_keygen` run the free-standing kind, and
-  the three limits below are limits of that kind. For a bound target the
-  harness needs a second notion of "the channel key of a party" (the ECDSA
-  ceremony's key seals the messages, the fresh key ends up in the key share).
-  Until then the bound kind is covered by the unit tests in
-  `crates/ome-core/src/eddsa/bound_tests.rs`, one of which plays 360 made-up
-  relay schedules against it without coverage guidance.
-- **Party counts.** Key generation: 2-of-2, 2-of-3 (EdDSA also 3-of-3). Signing:
-  two or three signers of a 2-of-3 key. Nothing with four to ten parties.
+- **Two checks of the ECDSA key generation** have still never been made to
+  fail by an input: "invalid polynomial commitment" and "the joint public key
+  is the identity" (see the table above). `./coverage.sh` shows which lines
+  the corpora reach.
+- **The hooked ECDSA key generation is not the shipped one in one respect:**
+  where the randomness of each base OT comes from. The base-OT functions
+  themselves, and every check, are the shipped code. The ordinary session
+  (`KeygenSession::new`) still runs in the signing targets' fixture, one
+  honest 2-of-3 key generation per process, and in any target started with
+  `OME_FUZZ_REAL_BASE_OT=1`.
+- **The bound EdDSA key generation: what its targets leave out.** A stranger
+  is modelled as a session of its own; a stranger who has recorded the
+  messages of *another* bound key generation of the same devices (another
+  setup instance) and replays them is not. Three of the four variants bind to
+  dealer-made ECDSA key shares, which is all a bound session reads (the
+  devices' channel keys, the key id, the public key). No run has a cheating
+  party and a stranger together.
+- **Party counts.** Key generation: 2-of-2, 2-of-3, 3-of-3. Signing: two or
+  three signers of a 2-of-3 key. Nothing with four to ten parties.
 - **More than one cheater, more than one stranger, and a cheater together
   with a second session.** In particular, nothing here runs a key generation in
   which strangers sit in two or more seats.
@@ -261,7 +397,8 @@ generation per process, with fixed seeds (about one second for ECDSA).
   receivers consistently and then follows with matching later rounds.** The
   harness changes one message at a time; it does not run a different honest
   strategy. For that reason the check "proof of knowledge of the secret does
-  not verify" of the EdDSA key generation has never been reached.
+  not verify" of the EdDSA key generation and the check "invalid polynomial
+  commitment" of the ECDSA key generation have never been reached.
 - **`ome_arith::plausible_size` with `tag_len == 0`** divides by zero. The Lean
   theorem assumes a non-zero tag length and `ome-core` always passes 16, so the
   target leaves that value out instead of reporting it.
@@ -274,7 +411,7 @@ generation per process, with fixed seeds (about one second for ECDSA).
 
 ```
 fuzz_targets/   one small file per target
-src/proto.rs    the four protocols: honest sessions, channel keys, message layouts, result checks
+src/proto.rs    the five protocols (the EdDSA key generation in both kinds): honest sessions, channel keys, message layouts, result checks
 src/net.rs      the session harness and the adversary's actions
 src/script.rs   the adversary's script format
 src/raw.rs      the round-1 harness

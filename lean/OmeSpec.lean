@@ -4,7 +4,10 @@ import OmeSpec.Schnorr
 import OmeSpec.Keygen
 import OmeSpec.Mul
 import OmeSpec.Bip32
+import OmeSpec.Secp256k1Primes
 import OmeSpec.Secp256k1
+import OmeSpec.Secp256k1Order
+import OmeSpec.Secp256k1Group
 import OmeSpec.Delivery
 import OmeSpec.Loops
 import OmeSpec.Codec

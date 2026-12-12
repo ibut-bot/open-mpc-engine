@@ -9,6 +9,12 @@ publish.workspace = true
 [features]
 # Compiles the ideal (trusted, single-process) OT used by tests. Never enable in a build that signs.
 insecure-test-ot = []
+# INSECURE, for tests and fuzzing only. Adds `KeygenSession::new_insecure_test_memo`: an ECDSA key generation
+# session that keeps every base-OT computation of the process (secrets included) in a table that is never
+# wiped, and looks a result up instead of computing it a second time. With fixed seeds, as in the fuzz
+# harness, a whole key generation then takes milliseconds. Never enable in a build that makes real keys;
+# nothing in this workspace enables it (only `fuzz/`, which is a workspace of its own).
+insecure-test-base-ot-memo = []
 
 [dependencies]
 # The pure arithmetic and delivery checks that are proved in Lean (see lean/OmeVerified).

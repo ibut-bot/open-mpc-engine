@@ -218,7 +218,8 @@ describe('SDK keygen and signing loops on open-mpc-engine', () => {
       expect(result.eddsa.publicKey).toBe(first!.eddsa.publicKey)
       // One after the other, the EdDSA keygen ran among the devices the ECDSA
       // keygen confirmed. Started together, there was nothing to bind it to.
-      expect(result.mode).toBe(batching ? 'free' : 'bound')
+      // In either order the EdDSA keygen runs among the devices of the ECDSA key.
+      expect(result.mode).toBe('bound')
     }
     eddsaVault = new Map(results.map((result, index) => [devices[index]!, result.eddsa]))
     console.log(

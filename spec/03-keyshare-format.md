@@ -71,6 +71,39 @@ body (curve 0x02) :=
    Until the second review only the first `t` shares were tied to `pk`; a stored share with an
    altered `X_p`, `p ≥ t`, loaded, and in EdDSA signing the honest holder `p` could then be blamed.
 
+## Fingerprint
+
+A value that every holder of a key can compute from its own key share and that is equal on two
+devices exactly when they agree on the whole public part of the key. Nothing secret goes in.
+
+```
+ECDSA:  fp = H("fp/ecdsa", key_id, pk[33], chain_code, [t], ids, X_0‖…‖X_{n-1}, Q_0‖…‖Q_{n-1})
+EdDSA:  fp = H("fp/eddsa", key_id, pk[32],             [t], ids, Y_0‖…‖Y_{n-1}, Q_0‖…‖Q_{n-1})
+vault:  fp = H("fp/vault", fp_ecdsa, fp_eddsa)
+```
+
+`H` is the hash of `00-conventions.md` §2 (every part length-prefixed). `[t]` is the threshold as
+one byte. `ids` is, for every party in keygen order, the length of its id (4 bytes, big-endian)
+and the id's UTF-8 bytes. `X_p` / `Y_p` are the public (verifying) shares and `Q_p` the channel
+public keys, in keygen order. The owner's index and the secrets are not part of it.
+
+**Code for people.** The 32 bytes are shown as eight groups of five decimal digits, separated by
+spaces: group `g` (0 to 7) is the big-endian 32-bit number in bytes `4g .. 4g+3`, modulo 100000,
+with leading zeros. Example: `79225 42293 81450 71943 03015 11264 58129 44311`. The code carries
+about 133 bits of the hash.
+
+**What it is for.** The first round of a key generation cannot be authenticated
+(`00-conventions.md` §5). Checks 6 and 7 above tie a share to its key and its owner's channel key
+to the owner's seat. So when all `n` devices that were meant to take part show the same
+fingerprint, the `n` channel keys in it are those of these `n` devices: nobody else holds a seat.
+Devices that an intruder kept apart end up with different keys and different fingerprints
+(test `devices_that_were_kept_apart_by_an_intruder_show_different_fingerprints`). The
+application shows the code on every device when a vault has been created and uses the vault only
+after the people at the devices have confirmed that the codes are the same.
+
+The fingerprint does not replace any check of the protocols, and it says nothing about a device
+that is one of the `n` and cheats.
+
 ## Vault integration (PoC decision pending, plan §8)
 
 - Default for the PoC: keep vault `libType: 'DKLS'`; the magic header tells engines apart. A new

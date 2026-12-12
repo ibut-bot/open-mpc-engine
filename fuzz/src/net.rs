@@ -13,7 +13,16 @@
 //!   seals it again, so the altered message is authentic.
 //! * **second session** (somebody else's session object in the name of a
 //!   party): in a key generation this is an outsider who holds only the relay
-//!   key; in a signing it is the same device after a restart.
+//!   key; in a signing it is the same device after a restart. A key generation
+//!   that is bound to an earlier key (spec 04 §2.5) has both: the stranger in
+//!   the `seat_` target, the restarted device in the `net_` target.
+//!
+//! In a bound key generation every round is authenticated with keys the
+//! stranger does not hold, so the rules are those of a signing and stricter:
+//! a stranger never takes a seat, never makes a device fail, never gets
+//! anybody blamed, and every device finishes once all genuine messages have
+//! arrived. None of the three documented limits of the free-standing key
+//! generation is accepted there, whatever `OME_FUZZ_STRICT` says.
 
 use crate::proto::{Field, Kind, Proto};
 use crate::script::*;
@@ -32,6 +41,8 @@ pub struct Options {
     /// There may be a second session object in the name of one party.
     pub extra: bool,
     /// Every run has that second session (the script's mode byte is ignored).
+    /// In a bound key generation this also says whose it is: a stranger's if
+    /// set, the same device's after a restart if not.
     pub always_extra: bool,
 }
 
@@ -78,8 +89,17 @@ struct Net<'a, P: Proto> {
     /// and the hash of its first (round-1 broadcast) message once it is known.
     real: Option<usize>,
     real_first: Option<u64>,
+    /// The objects whose end state the properties look at (not a cheater's
+    /// own session, not a stranger's).
+    judged: Vec<usize>,
     /// `(receiver object, hash of the bytes)` of everything delivered so far.
     seen: Vec<(usize, u64)>,
+    /// Bound key generation with a cheating party: that party's object.
+    track_first: Option<usize>,
+    /// `(receiver object, what the receiver can check of it, malformed)` for
+    /// every different authentic first-round message of the cheating party
+    /// that reached a receiver which was still running.
+    first_views: Vec<(usize, u64, bool)>,
     log: Vec<String>,
 }
 
@@ -368,8 +388,26 @@ impl<'a, P: Proto> Net<'a, P> {
         }
     }
 
+    fn note_first(&mut self, to: usize, what: u64, malformed: bool) {
+        let o = &self.objs[to];
+        if !o.done && o.error.is_none() && !self.first_views.iter().any(|f| f.0 == to && f.1 == what) {
+            self.first_views.push((to, what, malformed));
+        }
+    }
+
     fn deliver(&mut self, to: usize, bytes: &[u8]) {
         self.seen.push((to, view(bytes, self.objs[to].wire)));
+        if let Some(cheater) = self.track_first {
+            // The cheating party's own first message, unaltered. A copy that
+            // the relay hands to another receiver counts: in a broadcast every
+            // receiver finds its own tag.
+            let wire = self.objs[to].wire;
+            let what = view(bytes, wire);
+            let genuine_first = |p: &Packet| p.from == cheater && p.bytes.len() > OFF_ROUND && p.bytes[OFF_ROUND] == 1 && view(&p.bytes, wire) == what;
+            if to != cheater && self.history.iter().any(genuine_first) {
+                self.note_first(to, what, false);
+            }
+        }
         if tracing() {
             let what = match self.history.iter().find(|p| p.bytes == bytes) {
                 Some(p) => format!("round {} from object {}", round_from_attempt(bytes).0, p.from),
@@ -418,7 +456,7 @@ impl<'a, P: Proto> Net<'a, P> {
             attempts.push(self.objs[wire].attempt?);
         }
         attempts[self.objs[obj].wire] = self.objs[obj].attempt?;
-        Some(session_id(&c.channel.psid, &attempts))
+        Some(P::sid(self.w, session_id(&c.channel.psid, &attempts)))
     }
 
     /// The cheater's next message, opened, altered and sealed again.
@@ -455,8 +493,13 @@ impl<'a, P: Proto> Net<'a, P> {
                 }
             }
             2 => {
-                let cut = (x[4] as usize % 40) + 1;
-                new.truncate(new.len().saturating_sub(cut));
+                if x[5] == 0xff {
+                    // Nothing at all.
+                    new.clear();
+                } else {
+                    let cut = (x[4] as usize % 40) + 1;
+                    new.truncate(new.len().saturating_sub(cut));
+                }
             }
             3 => {
                 for _ in 0..(x[4] % 40) + 1 {
@@ -543,6 +586,25 @@ impl<'a, P: Proto> Net<'a, P> {
             }
         }
         let Some(sealed) = seal_as_sender(&c.channel, &sk, &c.chan_pk, &sid, env.round, env.from, env.to, &env.attempt, &new) else { return };
+        // Where every round runs on keys that are fixed before the session
+        // starts, the harness must seal exactly as the party's session does:
+        // the same plaintext gives the same bytes. (Otherwise the "cheater"
+        // would be one more stranger and the target would test nothing.)
+        if c.channel.round1_sealed && cheater < c.names.len() && new == plain {
+            assert!(sealed == packet.bytes, "harness out of date: how round {} of {} is sealed or which session id it uses", env.round, P::NAME);
+        }
+        if env.round == 1 && self.track_first == Some(cheater) {
+            let mut q = [0u8; 33];
+            let malformed = match new.get(..33) {
+                Some(head) if new.len() == 65 => {
+                    q.copy_from_slice(head);
+                    point_from_bytes(&q).is_none()
+                }
+                _ => true,
+            };
+            let what = view(&sealed, self.objs[packet.to].wire);
+            self.note_first(packet.to, what, malformed);
+        }
         // Bit 7 of the last byte: also let the original through later (the cheater says two things).
         let keep_original = x[6] & 0x80 != 0;
         if !keep_original {
@@ -615,9 +677,35 @@ impl<'a, P: Proto> Net<'a, P> {
         }
     }
 
+    /// Nothing that is judged can change any more.
     fn settled(&self) -> bool {
-        self.objs.iter().all(|o| o.done || o.error.is_some())
+        self.judged.iter().all(|&i| self.objs[i].done || self.objs[i].error.is_some())
     }
+}
+
+/// `P::check` is a function of the configuration and of the results, and with
+/// fixed seeds most runs end with the same results. Results that passed once
+/// are not checked again (the check of a key generation signs with the new
+/// shares, which costs more than the key generation itself).
+fn check_once<P: Proto>(w: &P::W, variant: u8, finished: &[(usize, Vec<u8>)], identical: bool) -> Result<(), String> {
+    static PASSED: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>> = std::sync::Mutex::new(None);
+    let mut parts: Vec<Vec<u8>> = vec![P::NAME.as_bytes().to_vec(), vec![variant, identical as u8]];
+    for (wire, result) in finished {
+        parts.push(vec![*wire as u8]);
+        parts.push(result.clone());
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+    let key = ome_core::hash::h("fuzz/checked", &refs);
+    if PASSED.lock().unwrap().get_or_insert_with(Default::default).contains(&key) {
+        return Ok(());
+    }
+    P::check(w, finished, identical)?;
+    let mut passed = PASSED.lock().unwrap();
+    let set = passed.get_or_insert_with(Default::default);
+    if set.len() < 1 << 16 {
+        set.insert(key);
+    }
+    Ok(())
 }
 
 /// Runs one script and checks every property. Panics on a violation.
@@ -632,6 +720,15 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
         MODE_EXTRA if opts.extra => Mode::Extra,
         _ => Mode::Relay,
     };
+    // A key generation whose first round nobody can authenticate (trust on
+    // first use): the three documented limits apply to it and to nothing else.
+    let open_keygen = c.keygen && !c.bound;
+    // Whose the second session object is: a stranger's, who holds only what
+    // the relay holds, or the party's own after a restart (it holds the
+    // party's long-term channel key). Without long-term keys the two are the
+    // same thing.
+    let stranger = mode == Mode::Extra && c.keygen && (open_keygen || opts.always_extra);
+    let second = if stranger { P::stranger(script.flags) } else { 1 };
     let mut objs = Vec::new();
     for wire in 0..n {
         objs.push(Obj { wire, session: P::session(w, wire, 0), chan_sk: c.chan_sk[wire], attempt: None, error: None, done: false, got_altered: Vec::new(), saw_real_first: false });
@@ -639,8 +736,8 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
     if mode == Mode::Extra {
         objs.push(Obj {
             wire: seat,
-            session: P::session(w, seat, 1),
-            chan_sk: P::chan_sk(w, seat, 1),
+            session: P::session(w, seat, second),
+            chan_sk: P::chan_sk(w, seat, second),
             attempt: None,
             error: None,
             done: false,
@@ -651,12 +748,36 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
     let cheater = match mode {
         Mode::Cheater => Some(seat),
         // An outsider's session in a key generation may cheat as well.
-        Mode::Extra if c.keygen && script.flags & 1 == 1 => Some(n),
+        Mode::Extra if stranger && script.flags & 1 == 1 => Some(n),
         _ => None,
     };
-    let real = if mode == Mode::Extra && c.keygen { Some(seat) } else { None };
-    let mut net: Net<P> =
-        Net { w, objs, pool: Vec::new(), pool_ids: Vec::new(), history: Vec::new(), cheater, real, real_first: None, seen: Vec::new(), log: Vec::new() };
+    let real = if stranger { Some(seat) } else { None };
+    let track_first = if c.bound && mode == Mode::Cheater { Some(seat) } else { None };
+    // Whose behaviour we judge. A cheater's own session is not judged. A
+    // stranger's session in a key generation is not judged either; a restarted
+    // device is.
+    let judged: Vec<usize> = (0..objs.len())
+        .filter(|&i| match mode {
+            Mode::Relay => true,
+            Mode::Cheater => i != seat,
+            Mode::Extra => i < n || !stranger,
+        })
+        .collect();
+    let mut net: Net<P> = Net {
+        w,
+        objs,
+        pool: Vec::new(),
+        pool_ids: Vec::new(),
+        history: Vec::new(),
+        cheater,
+        real,
+        real_first: None,
+        judged: judged.clone(),
+        seen: Vec::new(),
+        track_first,
+        first_views: Vec::new(),
+        log: Vec::new(),
+    };
     net.collect();
     for rec in &script.actions {
         net.step(rec);
@@ -709,17 +830,6 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
             net.log
         )
     };
-    // Whose behaviour we judge. A cheater's own session is not judged. An
-    // outsider's session in a key generation is not judged either; a restarted
-    // device in a signing is.
-    let judged: Vec<usize> = (0..net.objs.len())
-        .filter(|&i| match mode {
-            Mode::Relay => true,
-            Mode::Cheater => i != seat,
-            Mode::Extra => i < n || !c.keygen,
-        })
-        .collect();
-
     for &i in &judged {
         let o = &net.objs[i];
         let Some(e) = &o.error else { continue };
@@ -731,17 +841,24 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
                     // the device: the seat is blamed, and the seat is the
                     // device's (spec 00 §5, trust on first use). Never once the
                     // device's own first message has arrived.
-                    || (mode == Mode::Extra && c.keygen && *index as usize == seat && cheater.is_some() && !o.saw_real_first && tolerated("seat-blame"))
+                    // Not in a bound key generation: there the stranger's
+                    // messages are not messages at all.
+                    || (stranger && open_keygen && *index as usize == seat && cheater.is_some() && !o.saw_real_first && tolerated("seat-blame"))
             }
-            // Retryable; spec 00 §8 "Limits of the delivery rules" (forged or replayed round 1).
-            Error::Conflict(_) => c.keygen || mode != Mode::Relay,
-            // Views differ: an altered round 1 of a key generation, or a cheater.
-            Error::Inconsistent(_) => c.keygen || mode == Mode::Cheater,
+            // Retryable; spec 00 §8 "Limits of the delivery rules": a forged
+            // first message of a free-standing key generation, or a genuine
+            // first message of another attempt of a party that holds its
+            // long-term key (a restart, or a cheater). Never from what a
+            // relay or a stranger can do where round 1 is authenticated.
+            Error::Conflict(_) => open_keygen || (mode != Mode::Relay && !stranger),
+            // Views differ: an altered round 1 of a free-standing key
+            // generation, or a cheater.
+            Error::Inconsistent(_) => open_keygen || mode == Mode::Cheater,
             Error::InvalidSignature => mode == Mode::Cheater,
             _ => false,
         };
         if !ok {
-            let note = match (mode == Mode::Extra && c.keygen, o.saw_real_first) {
+            let note = match (stranger, o.saw_real_first) {
                 (true, true) => " [the first message of the real device had reached it before]",
                 (true, false) => " [the first message of the real device had not reached it yet]",
                 _ => "",
@@ -768,8 +885,47 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
             }
         }
     }
-    if let Err(what) = P::check(w, &finished, mode != Mode::Cheater) {
+    if let Err(what) = check_once::<P>(w, script.variant % P::VARIANTS, &finished, mode != Mode::Cheater) {
         fail(what, &net);
+    }
+    // Bound key generation: whatever a relay or a stranger did, a finished key
+    // share records for every device the fresh key that device chose. (After a
+    // restart the device has two session objects with two fresh keys; the
+    // check above still makes sure that all finished shares name the same one.)
+    if c.bound && mode != Mode::Cheater {
+        for (wire, result) in &finished {
+            for k in 0..n {
+                if mode == Mode::Extra && !stranger && k == seat {
+                    continue;
+                }
+                if P::seat_key(result, k) != point_to_bytes(&c.share_pk[k]) {
+                    fail(
+                        format!("the device at wire index {wire} finished a bound key generation with a channel key for the device at wire index {k} that is not that device's"),
+                        &net,
+                    );
+                }
+            }
+        }
+    }
+    // Bound key generation, a party cheats (it holds its long-term channel
+    // key, so its first message is authentic whatever it says). A receiver
+    // that was given a malformed first message (not 65 bytes, or a channel key
+    // that is not a point) or two different first messages must name that
+    // party: spec 04 §2.5 and spec 00 §8 rule 3. Every other first message is
+    // delivered in the end, so the receiver does get to look at it.
+    if c.bound && mode == Mode::Cheater {
+        for &i in &judged {
+            let mine: Vec<&(usize, u64, bool)> = net.first_views.iter().filter(|f| f.0 == i).collect();
+            let malformed = mine.iter().any(|f| f.2);
+            if mine.len() < 2 && !malformed {
+                continue;
+            }
+            let blamed = matches!(&net.objs[i].error, Some(Error::PartyMisbehaved { index, .. }) if *index as usize == seat);
+            if !blamed {
+                let what = if malformed { "a malformed first message" } else { "two different first messages" };
+                fail(format!("party object {i} was given {what} by the cheating party (authentic: sealed with that party's channel key) and did not name it"), &net);
+            }
+        }
     }
 
     // A message its sender altered must not be accepted as if nothing happened.
@@ -798,7 +954,7 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
     // "Limits"), also after that device has sent its last message.
     let partial = primaries_done != 0 && primaries_done != n;
     let only_conflicts = (0..n).all(|i| net.objs[i].done || matches!(net.objs[i].error, Some(Error::Conflict(_))));
-    let partial_allowed = c.keygen && only_conflicts && tolerated("keygen-partial");
+    let partial_allowed = open_keygen && only_conflicts && tolerated("keygen-partial");
     match mode {
         Mode::Relay => {
             // Injection alone cannot make an undisturbed party wait for ever.
@@ -809,10 +965,10 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
                 fail(format!("{primaries_done} of {n} honest parties finished and the others did not"), &net);
             }
         }
-        Mode::Extra if c.keygen => {
+        Mode::Extra if stranger => {
             // All listed devices are honest and live; somebody else runs one
             // more session in the name of the device at `seat`.
-            let real_key = ome_core::group::point_to_bytes(&c.chan_pk[seat]);
+            let real_key = point_to_bytes(&c.share_pk[seat]);
             let mut with_stranger = 0;
             for (wire, result) in &finished {
                 if *wire == seat || P::seat_key(result, seat) == real_key {
@@ -830,7 +986,8 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
                 }
                 // A stranger who is faster than the device for the whole key
                 // generation keeps the seat (spec 00 §5, trust on first use).
-                if !tolerated("seat-takeover") {
+                // Never in a bound key generation.
+                if !(open_keygen && tolerated("seat-takeover")) {
                     fail(
                         format!(
                             "the device at wire index {wire} finished the key generation with a stranger in the seat of the device at wire index {seat}, which is live (its first message was still under way)"
@@ -841,6 +998,11 @@ pub fn run<P: Proto>(script: &Script, opts: Options) {
             }
             if partial && with_stranger == 0 && !partial_allowed {
                 fail(format!("{primaries_done} of {n} listed devices finished the key generation and the others did not"), &net);
+            }
+            // Bound: a stranger cannot stop the key generation either. Every
+            // genuine message was delivered, so every device has finished.
+            if c.bound && primaries_done != n {
+                fail(format!("a stranger was there, every genuine message was delivered, and only {primaries_done} of {n} devices finished the bound key generation"), &net);
             }
         }
         _ => {}

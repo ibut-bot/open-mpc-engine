@@ -272,35 +272,53 @@ drives two sessions through one inbox, not of the protocol.
 The `MpcEngine` interface gives the EdDSA keygen a setup and a party name, nothing else. The
 TypeScript engine therefore remembers, per *vault creation* (setup bytes and local party), the
 device keys of the ECDSA key share at the moment the ECDSA keygen session hands it out with
-`finish()`. They stay inside WebAssembly memory. The rule:
+`finish()`. They stay inside WebAssembly memory.
 
-- The kind of a vault creation's EdDSA keygen is decided **when its first EdDSA keygen session is
-  created**: bound if the device keys are there, free-standing otherwise. It is then **kept for
-  every retry**. A device must not change the kind between attempts, or the devices would stop
-  understanding each other.
-- **SDK default (one keygen after the other): bound.** Every device has finished the ECDSA keygen
-  when it creates its EdDSA session.
-- **`tssBatching` (both keygens started together): free-standing.** The EdDSA session is created
-  before there is an ECDSA key to bind to. The second trust-on-first-use window of §2.5 is then
-  still there. An application that wants the binding does not use `tssBatching` with this engine.
-- An EdDSA keygen on a setup of its own (no ECDSA keygen of that setup on this engine):
-  free-standing.
+**The setup decides the kind.** The SDK creates a vault's two keys on one setup, the setup of the
+ECDSA keygen (kind `0x01`), which it hands to the EdDSA keygen as well.
+
+- **EdDSA keygen on an ECDSA keygen setup: always bound**, in whichever order the SDK starts the
+  two key generations. The session needs this device's keys from the ECDSA keygen of that setup:
+  - *They are there* (SDK default: one keygen after the other). The session starts at once.
+  - *They are not there yet* (`tssBatching`: both keygens started together, or the EdDSA session
+    is simply created first). The session **waits**: it hands out no message, and it keeps the
+    EdDSA keygen messages of this setup that arrive (at most 64, at most 4096 bytes each; other
+    input is ignored). When the ECDSA keygen session of the same setup and party hands out its
+    key share, the waiting session starts as a bound session and is given what was kept. Until
+    then `finish()` fails with **`State` (8)**. If the ECDSA keygen never finishes on this
+    device, the session never starts; the SDK's keygen loop then ends with its own timeout.
+    Only the latest waiting session of a vault creation is started; an older one is ended
+    (`inputMessage` reports "complete", `finish()` fails with `State`).
+  - *They were there and are gone* (the vault already has its EdDSA key, or the 15 minutes
+    below are over). Creating the session fails with **`State` (8)**. The application starts
+    the vault creation again.
+- **EdDSA keygen on an EdDSA keygen setup (kind `0x03`): free-standing.** A key on its own, not
+  part of a vault creation. Trust on first use (§2.4).
+- **No fallback.** The engine never runs a free-standing EdDSA keygen on a vault's setup. Since
+  the kind follows from the setup alone, every device and every retry uses the same kind.
 - The device keys are dropped when the bound EdDSA keygen hands out its key share, when a new
   ECDSA keygen session for the same setup and party is created (a new attempt of the vault
-  creation; the kind is then decided again, unless it was free-standing), after 15 minutes, or
-  when more than 64 vault creations are tracked at once (the oldest goes).
-- **No silent fallback.** If a vault creation is bound and its device keys are gone (the EdDSA
-  key was already generated, or the 15 minutes are over), creating a further EdDSA keygen session
-  for it fails with **`State` (8)**. The application starts the vault creation again.
+  creation; a session that is still waiting goes on waiting, for the keys of the new attempt),
+  after 15 minutes, or when more than 64 vault creations are tracked at once (the oldest goes,
+  and a session that waits for it is ended).
 - `engine.eddsaKeygenMode(setup, localPartyId)` reports the kind: `'bound'`, `'free'`, or
-  `undefined` before the first EdDSA session.
+  `undefined` before the first EdDSA session was asked for.
 
-Limits: the device keys live in the engine object. If the process restarts between the two
-keygens, a new engine knows nothing of the ECDSA keygen and would run a free-standing EdDSA
-keygen, which cannot finish with devices that run a bound one. (The SDK does not resume a vault
-creation after a restart; it starts over with a new setup.) And the engine takes "ECDSA keygen
-finished" from the call of `finish()`: an application that creates the EdDSA session before it
-has called `finish()` on the ECDSA session gets a free-standing keygen.
+Until the first version of this rule the kind was decided by timing: bound if the device keys
+were there when the first EdDSA session was created, free-standing otherwise. With `tssBatching`
+that meant a free-standing keygen, and with it a second trust-on-first-use window (second
+review, finding 8, the part that was left open). The rule above closes it.
+
+Limits. The device keys live in the engine object. If the process restarts between the two
+keygens, the new engine knows nothing of the ECDSA keygen: its EdDSA session waits and never
+starts. (The SDK does not resume a vault creation after a restart; it starts over with a new
+setup.) The waiting is done by the TypeScript engine, not by the core: another binding of the
+core has to implement the same rule. The core accepts a free-standing session on an ECDSA
+keygen setup, because nothing in a setup can stop a stranger from running one; what protects a
+device is that its own session is bound and ignores such a session's messages (§2.5).
+A relay that floods a waiting session with more than 64 well-formed EdDSA keygen messages of
+this setup can push out a genuine early message; the keygen then stalls and is retried. That is
+a denial of service, which the relay can cause anyway by dropping messages.
 
 ## 5. Tests that pin this document
 

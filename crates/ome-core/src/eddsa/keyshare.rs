@@ -15,7 +15,8 @@
 use crate::codec::{check_party_id, Reader, Writer};
 use crate::error::Error;
 use crate::group::{mul_g, point_from_bytes, point_to_bytes, scalar_from_bytes, scalar_to_bytes, Point, Scalar};
-use crate::keyshare::{open_container, seal_container, CURVE_ED25519};
+use crate::hash::h;
+use crate::keyshare::{open_container, party_ids_bytes, seal_container, CURVE_ED25519};
 use crate::setup::MAX_PARTIES;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar as EdScalar;
@@ -164,6 +165,23 @@ impl EddsaKeyshare {
             }
         }
         Ok(())
+    }
+
+    /// The fingerprint of this key (spec 03, "Fingerprint"): a hash of everything the
+    /// holders of the key must agree on, the channel public key of every
+    /// device included. The same on every device that holds a share of the
+    /// same key among the same devices; nothing in it is secret. See
+    /// [`crate::keyshare::EcdsaKeyshare::fingerprint`] for what it is for.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut shares = Vec::with_capacity(32 * self.verifying_shares.len());
+        for y in &self.verifying_shares {
+            shares.extend_from_slice(y);
+        }
+        let mut chans = Vec::with_capacity(33 * self.channel_pks.len());
+        for p in &self.channel_pks {
+            chans.extend_from_slice(&point_to_bytes(p).unwrap_or([0u8; 33]));
+        }
+        h("fp/eddsa", &[&self.key_id, &self.public_key, &[self.threshold], &party_ids_bytes(&self.party_ids), &shares, &chans])
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
